@@ -2,7 +2,7 @@
 import bpy
 
 from . import core, presets, previews
-from .props import wire_for_context
+from .props import needs_rebuild, wire_for_context
 
 
 def _context_info(context):
@@ -13,23 +13,6 @@ def _context_info(context):
         return wire.wire_mesh, wire, wire.wire_mesh.source
     src = ob if ob is not None and ob.type == "MESH" else None
     return context.scene.wire_mesh, None, src
-
-
-class WIREMESH_MT_presets(bpy.types.Menu):
-    bl_label = "Presets"
-    bl_idname = "WIREMESH_MT_presets"
-
-    def draw(self, context):
-        layout = self.layout
-        for name, values in presets.BUILTIN.items():
-            layout.operator("wire_mesh.apply_preset", text=name,
-                            icon_value=previews.icon_id(name, values)).name = name
-        user = presets.user_presets()
-        if user:
-            layout.separator()
-            for name, values in user.items():
-                layout.operator("wire_mesh.apply_preset", text=name,
-                                icon_value=previews.icon_id(name, values)).name = name
 
 
 class WIREMESH_MT_delete_preset(bpy.types.Menu):
@@ -74,20 +57,29 @@ class WIREMESH_PT_main(bpy.types.Panel):
             col.label(text="Object is in mm but the scene is not", icon="ERROR")
             col.operator("wire_mesh.set_scene_mm", icon="DRIVER_DISTANCE")
 
+        wm = context.window_manager
+        row = layout.row(align=True)
+        row.prop(wm, "wire_mesh_category", text="")
+        row.operator("wire_mesh.save_preset", text="", icon="ADD")
+        row.menu("WIREMESH_MT_delete_preset", text="", icon="REMOVE")
+        layout.template_icon_view(wm, "wire_mesh_gallery", show_labels=True,
+                                  scale=8.0, scale_popup=6.0)
+
+        # Status: green when the mesh matches the settings, red when a
+        # setting changed since the last build and Rebuild is needed.
         status, edited = previews.preset_status(s)
-        row = layout.row()
-        row.template_icon_view(context.window_manager, "wire_mesh_gallery",
-                               show_labels=True, scale=5.0, scale_popup=6.0)
-        col = row.column(align=True)
-        col.label(text="Preset:")
-        sub = col.row()
-        sub.alert = edited
-        sub.label(text=status, icon="PRESET" if not edited else "GREASEPENCIL")
-        col.separator()
-        buttons = col.row(align=True)
-        buttons.menu("WIREMESH_MT_presets", text="List", icon="COLLAPSEMENU")
-        buttons.operator("wire_mesh.save_preset", text="", icon="ADD")
-        buttons.menu("WIREMESH_MT_delete_preset", text="", icon="REMOVE")
+        stale = wire is not None and needs_rebuild(s)
+        box = layout.box().column(align=True)
+        if stale:
+            box.alert = True
+            box.label(text=status, icon="SEQUENCE_COLOR_01")
+            box.label(text="Settings changed: click Rebuild")
+        elif wire is not None or (s.preset_name and not edited):
+            box.label(text=status, icon="SEQUENCE_COLOR_04")
+        else:
+            box.label(text=status, icon="PRESET")
+        if wire is not None and s.built_info and not stale:
+            box.label(text="Built: " + s.built_info)
 
         col = layout.column()
         col.scale_y = 1.5
@@ -97,6 +89,7 @@ class WIREMESH_PT_main(bpy.types.Panel):
             info.label(text="Red = most segments, blue = fewest")
             col.operator("wire_mesh.finish_paint", icon="FILE_REFRESH")
         elif wire is not None:
+            col.alert = stale
             col.operator("wire_mesh.rebuild", icon="FILE_REFRESH")
         else:
             col.operator("wire_mesh.generate", icon="MOD_LATTICE")
@@ -221,6 +214,7 @@ class WIREMESH_PT_advanced(_Sub, bpy.types.Panel):
         layout.prop(s, "units")
         layout.prop(s, "unwrap_iterations")
         layout.prop(s, "merge_distance", text="Weld Distance (mm)")
+        layout.prop(s, "face_limit")
         if wire is not None:
             layout.operator("wire_mesh.copy_to_defaults", icon="COPYDOWN")
 
@@ -230,7 +224,6 @@ def menu_func(self, context):
 
 
 classes = (
-    WIREMESH_MT_presets,
     WIREMESH_MT_delete_preset,
     WIREMESH_PT_main,
     WIREMESH_PT_pattern,

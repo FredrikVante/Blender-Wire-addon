@@ -55,24 +55,47 @@ before = len(wire.data.polygons)
 assert bpy.ops.wire_mesh.finish_paint() == {"FINISHED"}
 assert bpy.context.active_object is wire and ob.mode == "OBJECT"
 print(f"paint flow ok: {before:,} -> {len(wire.data.polygons):,} faces after painting")
-# Preset gallery: picking a thumbnail applies the preset and records it.
+# Preset gallery: categories, picking a thumbnail applies the preset and
+# records it; the status turns red after a change and green after Rebuild.
 from wire_mesh import presets, previews  # noqa: E402
+from wire_mesh.props import needs_rebuild  # noqa: E402
 wm = bpy.context.window_manager
-items = previews._gallery_items(wm, bpy.context)
-# icon_id is 0 without a window, so check that every thumbnail loaded instead.
 missing = [n for n, v in presets.all_presets().items()
            if previews._pcoll.get(presets.thumbnail_key(n, v)) is None
            or previews._pcoll[presets.thumbnail_key(n, v)].image_size[0] == 0]
 print("presets without a thumbnail:", missing)
 bad += missing
-wm.wire_mesh_gallery = items[5][0]
 s = wire.wire_mesh
-assert s.preset_name == items[5][1] and s.pattern == presets.BUILTIN[items[5][1]]["pattern"]
-assert wm.wire_mesh_gallery == items[5][0], wm.wire_mesh_gallery
-print("status:", previews.preset_status(s))
+assert not needs_rebuild(s), "fresh build should be up to date"
+wm.wire_mesh_category = str(presets.categories().index("Woven wire"))
+items = previews._gallery_items(wm, bpy.context)
+assert all(presets.category_of(presets.all_presets()[i[1]]) == "Woven wire" for i in items[1:])
+wm.wire_mesh_gallery = items[2][0]
+assert s.preset_name == items[2][1] and wm.wire_mesh_gallery == items[2][0]
+assert needs_rebuild(s), "applying a preset should need a rebuild"
+draw_all("preset applied, stale")
+assert bpy.ops.wire_mesh.rebuild() == {"FINISHED"}
+assert not needs_rebuild(s)
+print("status:", previews.preset_status(s), "|", s.built_info)
 s.cell_width += 1.0
-assert wm.wire_mesh_gallery == "NONE" and previews.preset_status(s)[1]
+assert wm.wire_mesh_gallery == "NONE" and previews.preset_status(s)[1] and needs_rebuild(s)
 print("status after edit:", previews.preset_status(s))
 draw_all("preset edited")
+
+# User preset in a new category.
+presets.save("Smoke basket", s, "Baskets")
+assert "Baskets" in presets.categories()
+assert presets.category_of(presets.all_presets()["Smoke basket"]) == "Baskets"
+presets.delete("Smoke basket")
+assert "Baskets" not in presets.categories()
+
+# Too dense: a clear message that names the scale to use.
+s.pattern_scale = 10.0
+try:
+    bpy.ops.wire_mesh.rebuild()
+    raise AssertionError("expected an error")
+except RuntimeError as exc:
+    print("too dense message:", str(exc).strip())
+    assert "Scale is 10%" in str(exc)
 bpy.context.scene.unit_settings.scale_length = 1.0
 sys.exit(1 if bad else 0)

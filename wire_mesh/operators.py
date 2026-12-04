@@ -3,7 +3,7 @@ import bpy
 from bpy.props import StringProperty
 
 from . import core, presets
-from .props import copy_settings, wire_for_context, wire_object_for, wires_on
+from .props import copy_settings, settings_hash, wire_for_context, wire_object_for, wires_on
 
 
 def _target_settings(context):
@@ -12,8 +12,14 @@ def _target_settings(context):
     return wire.wire_mesh if wire is not None else context.scene.wire_mesh
 
 
+def _mark_built(settings, res):
+    settings.built_hash = settings_hash(settings)
+    settings.built_info = f"{res.faces:,} faces, {res.detail_info}"
+
+
 def _report_result(op, res):
-    msg = f"Wire mesh: {res.faces:,} faces in {res.seconds:.1f} s ({res.units_label})"
+    msg = (f"Wire mesh: {res.faces:,} faces in {res.seconds:.1f} s "
+           f"({res.detail_info}; {res.units_label})")
     if res.non_quads:
         op.report({"WARNING"}, msg + f", {res.non_quads} non-quad faces")
     else:
@@ -68,6 +74,7 @@ class WIREMESH_OT_generate(bpy.types.Operator):
         copy_settings(settings, wire.wire_mesh)
         wire.wire_mesh.is_wire = True
         wire.wire_mesh.source = src
+        _mark_built(wire.wire_mesh, res)
         if res.edge_mesh is not None:
             edge = bpy.data.objects.new(res.edge_mesh.name, res.edge_mesh)
             coll.objects.link(edge)
@@ -111,6 +118,7 @@ class WIREMESH_OT_rebuild(bpy.types.Operator):
             return {"CANCELLED"}
 
         _replace_mesh(wire, res.wire_mesh)
+        _mark_built(s, res)
         edge = s.edge_object
         if res.edge_mesh is None:
             if edge is not None:
@@ -180,15 +188,26 @@ class WIREMESH_OT_save_preset(bpy.types.Operator):
     bl_label = "Save Preset"
 
     name: StringProperty(name="Name", default="My preset")
+    category: StringProperty(
+        name="Category", default="",
+        description="Group to show the preset in. Type a new name (for example Baskets) "
+                    "to start a new group")
 
     def invoke(self, context, event):
+        from . import previews
+        self.category = previews.current_category(context)
         return context.window_manager.invoke_props_dialog(self)
 
     def execute(self, context):
+        from . import previews
         if not self.name.strip():
             self.report({"ERROR"}, "Give the preset a name")
             return {"CANCELLED"}
-        presets.save(self.name.strip(), _target_settings(context))
+        if self.name.strip() in presets.BUILTIN:
+            self.report({"ERROR"}, "That name is used by a built-in preset")
+            return {"CANCELLED"}
+        presets.save(self.name.strip(), _target_settings(context), self.category)
+        previews._chosen_category = self.category.strip() or None
         self.report({"INFO"}, f"Saved preset '{self.name.strip()}'")
         return {"FINISHED"}
 

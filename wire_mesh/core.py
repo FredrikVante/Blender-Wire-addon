@@ -30,6 +30,18 @@ class WireError(Exception):
     """A problem the user can fix (shown as an error report)."""
 
 
+class TooDense(WireError):
+    """The pattern would produce more faces than the limit allows."""
+
+    def __init__(self, estimate, limit):
+        super().__init__(f"The wire mesh would have about {estimate:,} faces "
+                         f"(limit {limit:,})")
+        self.estimate = estimate
+        self.limit = limit
+
+
+DEFAULT_FACE_LIMIT = 4_000_000
+
 WEIGHT_LAYER = "wire_weight"
 
 
@@ -478,6 +490,8 @@ class Detail:
         self.lo, self.hi = sorted((max(1, int(seg_min)), max(1, int(seg_max))))
         self.angle = max(float(angle), 1e-3)
         self._normals = {}
+        self.spans = 0
+        self.raised = 0
 
     @property
     def max_segments(self):
@@ -490,8 +504,22 @@ class Detail:
             self._normals[p] = n
         return n
 
+    def summary(self):
+        """Short text on what the detail did, for the report and the panel."""
+        if self.mode == "FIXED" or not self.spans:
+            return f"{self.fixed} segments"
+        pct = 100.0 * self.raised / self.spans
+        return f"{self.lo}-{self.hi} segments, {pct:.0f}% above {self.lo}"
+
     def __call__(self, p0, p1):
         """Segment count for the flat span from p0 to p1."""
+        n = self._count(p0, p1)
+        self.spans += 1
+        if n > self.lo:
+            self.raised += 1
+        return n
+
+    def _count(self, p0, p1):
         if self.mode == "FIXED":
             return self.fixed
         pm = ((p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5)
@@ -513,7 +541,7 @@ def inside_tolerance(sheet, rib_width):
 
 
 def build_lattice(sheet, pattern, width, height, rib_width, segments,
-                  offset=(0.0, 0.0), max_quads=4_000_000, detail=None):
+                  offset=(0.0, 0.0), max_faces=DEFAULT_FACE_LIMIT, detail=None):
     """Return (flat_verts, quads) of the quad-only pattern covering the sheet.
 
     The lattice is made of nodes (one quad where ribs meet) and ribs (a strip
@@ -551,12 +579,10 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
     tmax = math.ceil(max(c[1] for c in corners)) + 1
 
     sheet_area = sum(abs((t[1] - t[0]).cross(t[2] - t[0]).z) * 0.5 for t in sheet.tris_uv)
-    estimate = int(sheet_area / area * (2 * segments + 1))
-    if estimate > max_quads:
-        raise WireError(
-            f"The pattern would need about {estimate:,} quads before extrusion "
-            f"(limit {max_quads:,}). Use larger cells or fewer segments, or "
-            f"check the object's units.")
+    # Top and bottom of every lattice quad, plus side walls.
+    estimate = int(sheet_area / area * (2 * segments + 1) * 2.6)
+    if estimate > max_faces:
+        raise TooDense(estimate, max_faces)
 
     tol = inside_tolerance(sheet, rib_width)
     # Anything farther than this from a node centre belongs to no rib of it.
@@ -1049,6 +1075,7 @@ class Result:
         self.non_quads = 0
         self.seconds = 0.0
         self.units_label = ""
+        self.detail_info = ""
 
 
 def generate(obj, settings):
@@ -1073,6 +1100,7 @@ def generate(obj, settings):
     bm = extract_region(obj, depsgraph, s.region_mode, s.material_name,
                         s.side_mode, s.merge_distance, trim, weight_group)
     res = Result()
+    max_faces = int(getattr(s, "face_limit", DEFAULT_FACE_LIMIT / 1e6) * 1e6)
     try:
         sheet = flatten(bm, s.unwrap_iterations, rotation=s.pattern_rotation)
         detail = Detail(sheet, detail_mode, s.segments,
@@ -1084,11 +1112,13 @@ def generate(obj, settings):
                 sheet, s.pattern, s.cell_width, s.cell_height, s.rib_width,
                 s.weft_diameter, s.strand_count, s.wire_sides, detail,
                 relief=(s.mode == "RELIEF"), gap=s.surface_gap,
-                offset=(s.offset_x, s.offset_y), name=f"{obj.name} Wire")
+                offset=(s.offset_x, s.offset_y), name=f"{obj.name} Wire",
+                max_faces=max_faces)
         else:
             flat_verts, quads = build_lattice(
                 sheet, s.pattern, s.cell_width, s.cell_height, s.rib_width,
-                detail.max_segments, offset=(s.offset_x, s.offset_y), detail=detail)
+                detail.max_segments, offset=(s.offset_x, s.offset_y), detail=detail,
+                max_faces=max_faces)
             if s.mode == "RELIEF":
                 offset = s.surface_gap
             else:
@@ -1109,10 +1139,23 @@ def generate(obj, settings):
                 res.edge_mesh = wrap_and_solidify(sheet, bverts, bquads,
                                                   s.band_thickness, boff,
                                                   name=f"{obj.name} Edge")
+    except TooDense as exc:
+        raise WireError(_too_dense_message(exc, getattr(settings, "pattern_scale", 100.0))) from None
     finally:
         bm.free()
     res.faces = len(res.wire_mesh.polygons)
     res.non_quads = sum(1 for p in res.wire_mesh.polygons if p.loop_total != 4)
     res.seconds = time.perf_counter() - t0
     res.units_label = units_label
+    res.detail_info = detail.summary()
     return res
+
+
+def _too_dense_message(exc, scale):
+    # Face count grows with 1 / scale squared.
+    need = scale * math.sqrt(exc.estimate / exc.limit) * 1.05
+    need = int(math.ceil(need / 5.0) * 5)
+    return (f"This would make about {exc.estimate / 1e6:.1f} million faces, more than the "
+            f"limit of {exc.limit / 1e6:g} million. Scale is {scale:.0f}%: try {need}% or "
+            f"more, or use larger spacing, fewer wire sides or less detail. "
+            f"The limit can be raised under Advanced.")

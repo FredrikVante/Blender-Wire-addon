@@ -17,6 +17,8 @@ PRESET_FIELDS = (
     "segments_max", "detail_angle",
 )
 
+CATEGORIES = ("Expanded metal", "Grids", "Woven wire")
+
 BUILTIN = {
     "Expanded metal 6x4 mm": dict(pattern="DIAMOND", cell_width=6.0, cell_height=4.0,
                                   rib_width=0.6, rib_depth=0.5, segments=3),
@@ -51,6 +53,29 @@ BUILTIN = {
                              rib_width=1.0, weft_diameter=0.0, strand_count=4,
                              wire_sides=6, pattern_rotation=0.0),
 }
+
+
+for _values in BUILTIN.values():
+    _values["category"] = ("Expanded metal" if _values["pattern"] == "DIAMOND"
+                           else "Grids" if _values["pattern"] == "SQUARE" else "Woven wire")
+
+
+def category_of(values):
+    cat = values.get("category")
+    if cat:
+        return cat
+    pattern = values.get("pattern")
+    return "Expanded metal" if pattern == "DIAMOND" else "Grids" if pattern == "SQUARE" else "Woven wire"
+
+
+def categories():
+    """Built-in categories first, then any made up when saving presets."""
+    out = list(CATEGORIES)
+    for values in user_presets().values():
+        cat = category_of(values)
+        if cat not in out:
+            out.append(cat)
+    return out
 
 
 # Thumbnail shown for a user preset: the built-in preset with the same pattern.
@@ -131,8 +156,9 @@ def apply(settings, values, name=None):
                 pass
 
 
-def save(name, settings):
+def save(name, settings, category=""):
     values = {k: getattr(settings, k) for k in PRESET_FIELDS}
+    values["category"] = category.strip() or category_of(values)
     if hasattr(settings, "preset_name"):
         settings.preset_name = name
     with open(_file_for(name), "w", encoding="utf-8") as fh:

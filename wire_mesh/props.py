@@ -51,7 +51,7 @@ class WireMeshSettings(bpy.types.PropertyGroup):
                               description="Segments on flat or unpainted parts")
     segments_max: IntProperty(name="Max Segments", default=4, min=1, max=16,
                               description="Segments on strongly curved or fully painted parts")
-    detail_angle: FloatProperty(name="Angle per Segment", default=math.radians(10.0),
+    detail_angle: FloatProperty(name="Angle per Segment", default=math.radians(6.0),
                                 min=math.radians(1.0), max=math.radians(90.0), subtype="ANGLE",
                                 description="Add one segment for every this much the surface "
                                             "bends under a rib. Smaller is smoother")
@@ -116,8 +116,14 @@ class WireMeshSettings(bpy.types.PropertyGroup):
     hide_source: BoolProperty(name="Hide Source", default=True,
                               description="Hide the source object in the viewport and in renders")
 
+    face_limit: FloatProperty(name="Face Limit (millions)", default=4.0, min=0.5, max=50.0,
+                              precision=1,
+                              description="Stop with a message instead of building a mesh larger "
+                                          "than this, which could make Blender slow or run out of memory")
     preset_name: StringProperty(name="Preset", options={"HIDDEN"},
                                 description="The preset these settings came from")
+    built_hash: StringProperty(options={"HIDDEN"})
+    built_info: StringProperty(options={"HIDDEN"})
 
     # Set on generated wire objects only
     is_wire: BoolProperty(default=False, options={"HIDDEN"})
@@ -134,7 +140,21 @@ SETTING_FIELDS = (
     "region_mode", "material_name", "side_mode", "trim_top", "trim_distance",
     "edge_style", "frame_radius", "frame_sides", "band_width", "band_thickness",
     "units", "unwrap_iterations", "merge_distance", "hide_source", "preset_name",
+    "face_limit",
 )
+
+# Settings that don't change the built mesh.
+_NOT_BUILT = {"preset_name", "hide_source"}
+
+
+def settings_hash(s):
+    """Fingerprint of everything that shapes the mesh, to tell when a wire
+    needs a rebuild."""
+    return repr(tuple(getattr(s, f) for f in SETTING_FIELDS if f not in _NOT_BUILT))
+
+
+def needs_rebuild(s):
+    return bool(s.is_wire) and s.built_hash != settings_hash(s)
 
 
 def copy_settings(src, dst):

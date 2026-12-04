@@ -13,7 +13,7 @@ import math
 import bpy
 from mathutils import Vector
 
-from .core import WireError, fix_uv_mirroring, inside_tolerance
+from .core import DEFAULT_FACE_LIMIT, TooDense, WireError, fix_uv_mirroring, inside_tolerance
 
 # order: which wire is on top at a crossing. profile: shape between crossings.
 # dutch: warp wires stay straight and the weft wraps around them.
@@ -95,7 +95,7 @@ class _Profile:
 
 def build_weave(sheet, pattern, spacing_u, spacing_v, d_warp, d_weft, strands,
                 sides, detail, relief=False, gap=0.0, offset=(0.0, 0.0),
-                name="Wire Mesh", max_quads=4_000_000):
+                name="Wire Mesh", max_faces=DEFAULT_FACE_LIMIT):
     """Return a new quad-only mesh of woven wire covering the sheet."""
     spec = SPECS[pattern]
     d_weft = d_weft if d_weft > 0.0 else d_warp
@@ -130,11 +130,8 @@ def build_weave(sheet, pattern, spacing_u, spacing_v, d_warp, d_weft, strands,
     n_max = detail.max_segments
     estimate = int(sheet_area * count * sides * (
         prof_warp.max_samples(n_max) + prof_weft.max_samples(n_max)) / (spacing_u * spacing_v))
-    if estimate > max_quads:
-        raise WireError(
-            f"The weave would need about {estimate:,} quads (limit {max_quads:,}). "
-            f"Use a larger spacing or scale, fewer wire sides or less detail, "
-            f"or check the object's units.")
+    if estimate > max_faces:
+        raise TooDense(estimate, max_faces)
 
     ou, ov = offset
     order = spec["order"]

@@ -29,20 +29,61 @@ def target_settings(context):
     return wire.wire_mesh if wire is not None else context.scene.wire_mesh
 
 
+_chosen_category = None  # the category picked in this session, if any
+
+
+def current_category(context):
+    cats = presets.categories()
+    if _chosen_category in cats:
+        return _chosen_category
+    values = presets.all_presets().get(target_settings(context).preset_name)
+    return presets.category_of(values) if values else cats[0]
+
+
+def _category_items(self, context):
+    global _cat_items
+    _cat_items = [(str(i), c, f"Show the '{c}' presets", i)
+                  for i, c in enumerate(presets.categories())]
+    return _cat_items
+
+
+_cat_items = []
+
+
+def _category_get(self):
+    cats = presets.categories()
+    return cats.index(current_category(bpy.context))
+
+
+def _category_set(self, value):
+    global _chosen_category
+    cats = presets.categories()
+    if 0 <= value < len(cats):
+        _chosen_category = cats[value]
+
+
 def _gallery_items(self, context):
+    """Presets of the current category. Values are global positions, so they
+    stay the same whichever category is shown."""
     global _items
-    items = [("NONE", "Custom", "Settings that don't match a preset", "PRESET", 0)]
+    cat = current_category(context)
+    items = [("NONE", "Custom", "Settings that don't match a preset in this category",
+              "PRESET", 0)]
     for i, (name, values) in enumerate(presets.all_presets().items(), start=1):
-        items.append((str(i), name, f"Apply the '{name}' preset", icon_id(name, values), i))
+        if presets.category_of(values) == cat:
+            items.append((str(i), name, f"Apply the '{name}' preset",
+                          icon_id(name, values), i))
     _items = items
     return items
 
 
 def _gallery_get(self):
-    s = target_settings(bpy.context)
+    context = bpy.context
+    s = target_settings(context)
     all_p = presets.all_presets()
     name = s.preset_name
-    if name in all_p and presets.matches(s, all_p[name]):
+    if (name in all_p and presets.matches(s, all_p[name])
+            and presets.category_of(all_p[name]) == current_category(context)):
         return list(all_p).index(name) + 1
     return 0
 
@@ -77,6 +118,9 @@ def register():
         for fn in sorted(os.listdir(THUMB_DIR)):
             if fn.endswith(".png"):
                 _pcoll.load(fn[:-4], os.path.join(THUMB_DIR, fn), "IMAGE")
+    bpy.types.WindowManager.wire_mesh_category = EnumProperty(
+        name="Category", description="Which group of presets to show",
+        items=_category_items, get=_category_get, set=_category_set)
     bpy.types.WindowManager.wire_mesh_gallery = EnumProperty(
         name="Preset", description="Pick a preset by its picture",
         items=_gallery_items, get=_gallery_get, set=_gallery_set)
@@ -85,6 +129,7 @@ def register():
 def unregister():
     global _pcoll
     del bpy.types.WindowManager.wire_mesh_gallery
+    del bpy.types.WindowManager.wire_mesh_category
     if _pcoll is not None:
         bpy.utils.previews.remove(_pcoll)
         _pcoll = None

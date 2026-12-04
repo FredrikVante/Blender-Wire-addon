@@ -2,7 +2,7 @@
 
 A Blender extension (Blender 5.0+, macOS and Windows) that wraps expanded metal, grids and woven wire cloth onto any surface. It produces a clean, closed solid made only of quads.
 
-Status: **prototype (0.3.1)**.
+Status: **prototype (0.4.0)**.
 
 ![Diamond mesh on the built-in test tub](docs/test_tub.jpg)
 
@@ -29,11 +29,15 @@ Status: **prototype (0.3.1)**.
 | Detail | **Fixed** (same segments everywhere), **Auto** (one more segment per set angle the surface bends under a rib, between min and max), or **Weight Paint** (paint a vertex group on the source: weight 0 = min segments, 1 = max). **Paint Detail** opens Weight Paint on the source with the group ready; **Rebuild Wire Mesh** goes back and rebuilds |
 | Placement | Cut Through or Relief, surface offset, region (whole object, material, selected faces), outer side only, hide source |
 | Edge | **Straight top edge** (cuts with a horizontal plane a set distance below the top), edge finish: none (ribs end flush), round tube, or flat band |
-| Advanced | Object units (Auto, Scene, 1 unit = 1 mm), flatten iterations, weld distance |
+| Advanced | Object units (Auto, Scene, 1 unit = 1 mm), flatten iterations, weld distance, face limit |
 
 All sizes are in millimetres. **Auto** units detect CAD and STEP imports with 1 unit = 1 mm.
 
-**Presets:** twelve built-in presets (five sheet patterns, seven weaves), picked from a thumbnail gallery or the List menu. The panel shows which preset the settings came from, and marks it *(edited)* once you change a value. **+** saves the current pattern and edge settings as your own preset, and **−** deletes one. User presets are JSON files in the extension's user folder, so they survive updates and can be shared.
+**Presets:** twelve built-in presets in three categories (Expanded metal, Grids, Woven wire), picked from a large thumbnail gallery. **+** saves the current settings as your own preset in any category; type a new category name (for example *Baskets*) to start a new group. **−** deletes one of your presets. User presets are JSON files in the extension's user folder, so they survive updates and can be shared.
+
+**Status:** below the gallery, a green dot means the wire mesh matches its settings. A red dot means a setting changed since the last build, and the Rebuild button turns red until you click it. The preset name shows *(edited)* after you change one of its values, and the last build's face count and detail are listed.
+
+**Face limit:** a build that would pass the face limit (4 million by default, Advanced) stops with a message naming a Scale that fits.
 
 ## Install
 
