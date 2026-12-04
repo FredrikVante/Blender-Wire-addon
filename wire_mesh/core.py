@@ -51,7 +51,7 @@ WEIGHT_LAYER = "wire_weight"
 
 def extract_region(obj, depsgraph, region_mode="ALL", material_name="",
                    side_mode="AUTO", merge_distance=1e-5, trim_distance=None,
-                   weight_group=None):
+                   weight_group=None, notes=None):
     """Return a cleaned bmesh in world space holding only the target region.
 
     With `weight_group`, that vertex group's weights are copied into a float
@@ -102,10 +102,19 @@ def extract_region(obj, depsgraph, region_mode="ALL", material_name="",
 
     if side_mode == "AUTO":
         _keep_outer_side(bm)
-    _keep_largest_component(bm)
+    dropped = _keep_largest_component(bm)
     if trim_distance is not None and bm.verts:
         _trim_top(bm, trim_distance)
-        _keep_largest_component(bm)
+        dropped_after_trim = _keep_largest_component(bm)
+    else:
+        dropped_after_trim = 0.0
+    if notes is not None:
+        if dropped > 0.05:
+            notes.append(f"{dropped:.0%} of the surface was left out because it isn't "
+                         f"connected to the rest. Try a larger Weld Distance (Advanced)")
+        if dropped_after_trim > 0.05:
+            notes.append(f"{dropped_after_trim:.0%} of the surface was left out because the "
+                         f"Straight Top Edge cut separated it. Try turning it off")
     bm.normal_update()
     if len(bm.faces) == 0:
         bm.free()
@@ -195,6 +204,8 @@ def _trim_top(bm, distance):
 
 
 def _keep_largest_component(bm):
+    """Delete all but the largest connected piece. Returns the fraction of
+    the area that was deleted."""
     seen = set()
     best, best_area = None, -1.0
     comps = []
@@ -212,14 +223,17 @@ def _keep_largest_component(bm):
                     if g not in seen:
                         seen.add(g)
                         stack.append(g)
-        comps.append(comp)
+        comps.append(area)
         if area > best_area:
             best, best_area = comp, area
-    if len(comps) > 1:
-        keep = set(best)
-        bmesh.ops.delete(bm, geom=[f for f in bm.faces if f not in keep],
-                         context="FACES_ONLY")
-        _delete_loose(bm)
+    if len(comps) <= 1:
+        return 0.0
+    keep = set(best)
+    bmesh.ops.delete(bm, geom=[f for f in bm.faces if f not in keep],
+                     context="FACES_ONLY")
+    _delete_loose(bm)
+    total = sum(comps)
+    return (total - best_area) / total if total > 0.0 else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -1076,6 +1090,7 @@ class Result:
         self.seconds = 0.0
         self.units_label = ""
         self.detail_info = ""
+        self.notes = []
 
 
 def generate(obj, settings):
@@ -1097,9 +1112,9 @@ def generate(obj, settings):
         weight_group = s.detail_group.strip()
         if not weight_group:
             raise WireError("Pick the vertex group that holds the painted detail")
-    bm = extract_region(obj, depsgraph, s.region_mode, s.material_name,
-                        s.side_mode, s.merge_distance, trim, weight_group)
     res = Result()
+    bm = extract_region(obj, depsgraph, s.region_mode, s.material_name,
+                        s.side_mode, s.merge_distance, trim, weight_group, res.notes)
     max_faces = int(getattr(s, "face_limit", DEFAULT_FACE_LIMIT / 1e6) * 1e6)
     try:
         sheet = flatten(bm, s.unwrap_iterations, rotation=s.pattern_rotation)

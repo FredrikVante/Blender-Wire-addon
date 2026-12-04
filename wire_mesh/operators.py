@@ -21,7 +21,11 @@ def _report_result(op, res):
     msg = (f"Wire mesh: {res.faces:,} faces in {res.seconds:.1f} s "
            f"({res.detail_info}; {res.units_label})")
     if res.non_quads:
-        op.report({"WARNING"}, msg + f", {res.non_quads} non-quad faces")
+        msg += f", {res.non_quads} non-quad faces"
+    if res.notes:
+        op.report({"WARNING"}, msg + ". " + ". ".join(res.notes))
+    elif res.non_quads:
+        op.report({"WARNING"}, msg)
     else:
         op.report({"INFO"}, msg)
 
