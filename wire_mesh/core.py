@@ -51,7 +51,7 @@ WEIGHT_LAYER = "wire_weight"
 
 def extract_region(obj, depsgraph, region_mode="ALL", material_name="",
                    side_mode="AUTO", merge_distance=1e-5, trim_distance=None,
-                   weight_group=None, notes=None, trim_axis="AUTO"):
+                   weight_group=None, notes=None, trim_axis="AUTO", seam_gap=0.0):
     """Return a cleaned bmesh in world space holding only the target region.
 
     With `weight_group`, that vertex group's weights are copied into a float
@@ -102,19 +102,21 @@ def extract_region(obj, depsgraph, region_mode="ALL", material_name="",
 
     if side_mode == "AUTO":
         _keep_outer_side(bm)
-    dropped = _keep_largest_component(bm)
+    if seam_gap > merge_distance:
+        close_slits(bm, seam_gap)
+    dropped = _drop_small_components(bm)
     if trim_distance is not None and bm.verts:
         _trim_top(bm, trim_distance, trim_up_axis(bm, obj, trim_axis))
-        dropped_after_trim = _keep_largest_component(bm)
+        dropped_after_trim = _drop_small_components(bm)
     else:
         dropped_after_trim = 0.0
     if notes is not None:
-        if dropped > 0.05:
-            notes.append(f"{dropped:.0%} of the surface was left out because it isn't "
-                         f"connected to the rest. Try a larger Weld Distance (Advanced)")
-        if dropped_after_trim > 0.05:
+        if dropped > 0.02:
+            notes.append(f"{dropped:.0%} of the surface was left out: small loose pieces. "
+                         f"Try a larger Weld Distance (Advanced)")
+        if dropped_after_trim > 0.02:
             notes.append(f"{dropped_after_trim:.0%} of the surface was left out because the "
-                         f"Straight Top Edge cut separated it. Try turning it off")
+                         f"Straight Top Edge cut it into small pieces. Try turning it off")
     bm.normal_update()
     if len(bm.faces) == 0:
         bm.free()
@@ -227,31 +229,259 @@ def trim_up_axis(bm, obj, mode="AUTO"):
         n = len(pts)
         return sum((pts[(i + 1) % n] - pts[i]).length for i in range(n if cyclic else n - 1))
 
-    pts = max(loops, key=loop_length)[0]
-    if len(pts) < 3:
-        return world_z
-    arr = np.array([tuple(p) for p in pts])
-    centre = arr.mean(axis=0)
-    _, vecs = np.linalg.eigh(np.cov((arr - centre).T))
-    normal = Vector(vecs[:, 0])  # smallest spread: the rim plane's normal
-    if normal.length < 1e-12:
-        return world_z
-    normal.normalize()
+    def plane_of(pts):
+        arr = np.array([tuple(p) for p in pts])
+        centre = arr.mean(axis=0)
+        vals, vecs = np.linalg.eigh(np.cov((arr - centre).T))
+        return Vector(centre), Vector(vecs[:, 0]), vals
+
     area_sum, mass = 0.0, Vector((0.0, 0.0, 0.0))
     for f in bm.faces:
         a = f.calc_area()
         mass += f.calc_center_median() * a
         area_sum += a
-    if area_sum > 0.0 and (Vector(centre) - mass / area_sum).dot(normal) < 0.0:
-        normal = -normal
-    return normal
+    if area_sum > 0.0:
+        mass /= area_sum
+
+    # 1. The longest flat open edge: the rim of a basket.
+    lengths = [loop_length(lp) for lp in loops]
+    longest = max(lengths)
+    for lp, length in sorted(zip(loops, lengths), key=lambda x: -x[1]):
+        if length < 0.5 * longest or len(lp[0]) < 3:
+            break
+        centre, normal, vals = plane_of(lp[0])
+        if vals[0] <= (0.01 ** 2) * vals[1] and normal.length > 1e-12:
+            normal.normalize()
+            if (centre - mass).dot(normal) < 0.0:
+                normal = -normal
+            return normal
+
+    # 2. No flat rim (a seam runs down from it, or a rolled lip): of a few
+    # likely axes, the one the open edges sit highest along, since a rim is
+    # at the top of a basket. Candidates are the object and world axes and
+    # the axes of the surface normals (the least-used one is up for walls
+    # with no floor).
+    cov = np.zeros((3, 3))
+    for f in bm.faces:
+        n = np.array(tuple(f.normal))
+        cov += f.calc_area() * np.outer(n, n)
+    _, vecs = np.linalg.eigh(cov)
+    m3 = obj.matrix_world.to_3x3()
+    cands = [Vector(vecs[:, k]) for k in range(3)]
+    cands += [m3 @ Vector(ax) for ax in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
+    cands += [Vector((1.0, 0.0, 0.0)), Vector((0.0, 1.0, 0.0)), world_z]
+    rim = [lp for lp, length in zip(loops, lengths) if length >= 0.5 * longest]
+    coords = np.array([tuple(v.co) for v in bm.verts])
+    best, best_score = world_z, -1.0
+    for axis in cands:
+        if axis.length < 1e-12:
+            continue
+        axis = axis.normalized()
+        for a in (axis, -axis):
+            h = coords @ np.array(tuple(a))
+            lo, span = h.min(), h.max() - h.min()
+            if span <= 0.0:
+                continue
+            total, weight = 0.0, 0.0
+            for pts, cyclic in rim:
+                n = len(pts)
+                for i in range(n if cyclic else n - 1):
+                    p, q = pts[i], pts[(i + 1) % n]
+                    w = (q - p).length
+                    total += w * (((p + q) * 0.5).dot(a) - lo) / span
+                    weight += w
+            if weight <= 0.0:
+                continue
+            # Ties (a flat sheet) go to the axis nearest world Z.
+            score = total / weight + 0.02 * a.dot(world_z)
+            if score > best_score:
+                best, best_score = a, score
+    return best
 
 
-def _keep_largest_component(bm):
-    """Delete all but the largest connected piece. Returns the fraction of
-    the area that was deleted."""
+def _pieces(bm):
+    """Connected piece number of every vertex."""
+    piece = {}
+    pid = 0
+    for v0 in bm.verts:
+        if v0 in piece:
+            continue
+        piece[v0] = pid
+        stack = [v0]
+        while stack:
+            v = stack.pop()
+            for e in v.link_edges:
+                o = e.other_vert(v)
+                if o not in piece:
+                    piece[o] = pid
+                    stack.append(o)
+        pid += 1
+    return piece
+
+
+def close_slits(bm, gap):
+    """Fill thin slits: open edges of one piece that run side by side less
+    than `gap` apart, such as the seam of a rolled sheet-metal bin that the
+    CAD model leaves open. New faces bridge the slit, so the pattern runs
+    across it; nothing else moves. A lapped seam (the ends laid over each
+    other) is left alone: basket wrap handles it. Returns the number of faces
+    added."""
+    from mathutils.bvhtree import BVHTree
+    from mathutils.geometry import intersect_point_line
+    from mathutils.kdtree import KDTree
+
+    edges = [e for e in bm.edges if e.is_boundary]
+    if not edges:
+        return 0
+    piece = _pieces(bm)
+
+    verts = {v for e in edges for v in e.verts}
+    nbr = {v: [e.other_vert(v) for e in v.link_edges if e.is_boundary] for v in verts}
+
+    def near_along(v):
+        """Vertices less than 3 * gap away from v along the open edge."""
+        seen = {v: 0.0}
+        frontier = [v]
+        while frontier:
+            nxt = []
+            for x in frontier:
+                for o in nbr.get(x, ()):
+                    d = seen[x] + (o.co - x.co).length
+                    if d < 3.0 * gap and d < seen.get(o, math.inf):
+                        seen[o] = d
+                        nxt.append(o)
+            frontier = nxt
+        return seen
+
+    def tangent(v):
+        ns = nbr[v]
+        if len(ns) != 2:
+            return None
+        t = ns[1].co - ns[0].co
+        return t.normalized() if t.length > 1e-12 else None
+
+    kd_items = []
+    for i, e in enumerate(edges):
+        a, b = e.verts[0].co, e.verts[1].co
+        n = max(1, int(math.ceil((b - a).length / gap)))
+        for k in range(n + 1):
+            kd_items.append((a.lerp(b, k / n), i))
+    kd = KDTree(len(kd_items))
+    for co, i in kd_items:
+        kd.insert(co, i)
+    kd.balance()
+
+    tree = BVHTree.FromBMesh(bm)
+    bm.verts.index_update()
+    partner = {}
+    splits = {}
+    for v in sorted(verts, key=lambda x: x.index):
+        tv = tangent(v)
+        if tv is None:
+            continue
+        close = near_along(v)
+        best = None
+        for _co, i, _d in kd.find_range(v.co, gap * 1.5):
+            e = edges[i]
+            a, b = e.verts
+            if a in close or b in close or piece[a] != piece[v]:
+                continue
+            d_edge = b.co - a.co
+            if d_edge.length < 1e-12 or abs(tv.dot(d_edge.normalized())) < 0.7:
+                continue  # not running alongside
+            p, t = intersect_point_line(v.co, a.co, b.co)
+            if not -0.02 <= t <= 1.02:
+                continue  # beyond the edge's end: the edges only line up end to end
+            t = min(max(t, 0.0), 1.0)
+            off = a.co.lerp(b.co, t) - v.co
+            dist = off.length
+            if dist > gap or dist < 1e-12:
+                continue
+            if abs(off.normalized().dot(v.normal)) > 0.5:
+                continue  # across the thickness, not across the surface
+            hit = tree.find_nearest(v.co + off * 0.5)
+            if hit[0] is not None and hit[3] < 0.25 * dist:
+                continue  # surface in between: the edges overlap (a lap), no slit
+            if best is None or dist < best[0]:
+                best = (dist, e, t)
+        if best is None:
+            continue
+        _, e, t = best
+        length = e.calc_length()
+        snap = min(gap * 0.25, length * 0.3)
+        if t * length <= snap:
+            partner[v] = e.verts[0]
+        elif (1.0 - t) * length <= snap:
+            partner[v] = e.verts[1]
+        else:
+            splits.setdefault(e, []).append((t, v))
+
+    # Split edges where a vertex across the slit meets them.
+    for e, items in splits.items():
+        items.sort(key=lambda x: x[0])
+        a, b = e.verts
+        cur, done = e, 0.0
+        for t, v in items:
+            f = (t - done) / (1.0 - done) if done < 1.0 else 0.0
+            if not 1e-6 < f < 1.0 - 1e-6:
+                continue
+            _e, new_v = bmesh.utils.edge_split(cur, a, f)
+            piece[new_v] = piece[a]
+            partner[v] = new_v
+            partner[new_v] = v
+            cur = next((x for x in new_v.link_edges if x.other_vert(new_v) is b), None)
+            if cur is None:
+                break
+            a, done = new_v, t
+    if not partner:
+        return 0
+    # Endpoints snapped to keep their own partner; give the others one back.
+    for v, w in list(partner.items()):
+        partner.setdefault(w, v)
+
+    made = 0
+    done_sets = set()
+    for e in [e for e in bm.edges if e.is_boundary]:
+        x, y = e.verts
+        px, py = partner.get(x), partner.get(y)
+        if px is None or py is None:
+            continue
+        if px is py:
+            ring = [x, y, px]
+        else:
+            link = bm.edges.get((px, py))
+            if link is None or not link.is_boundary:
+                continue
+            ring = [x, y, py, px]
+        if len(set(ring)) != len(ring):
+            continue
+        key = frozenset(ring)
+        if key in done_sets or bm.faces.get(ring) is not None:
+            continue
+        # Match the winding of the face already on the edge x-y.
+        lp = e.link_loops[0]
+        if lp.vert is x:  # that face runs x -> y, so the new one runs y -> x
+            ring = [y, x] + ring[2:][::-1]
+        try:
+            bm.faces.new(ring)
+        except ValueError:
+            continue
+        done_sets.add(key)
+        made += 1
+    if made:
+        bm.normal_update()
+    return made
+
+
+MIN_PART = 0.03  # pieces smaller than this share of the area are left out
+
+
+def _drop_small_components(bm, min_fraction=MIN_PART):
+    """Delete connected pieces smaller than `min_fraction` of the total area
+    (loose bits of CAD exports). Every larger piece is kept and gets its own
+    pattern, like the walls and the bottom plate of a bin. Returns the
+    fraction of the area that was deleted."""
     seen = set()
-    best, best_area = None, -1.0
     comps = []
     for f in bm.faces:
         if f in seen:
@@ -267,17 +497,18 @@ def _keep_largest_component(bm):
                     if g not in seen:
                         seen.add(g)
                         stack.append(g)
-        comps.append(area)
-        if area > best_area:
-            best, best_area = comp, area
+        comps.append((area, comp))
     if len(comps) <= 1:
         return 0.0
-    keep = set(best)
-    bmesh.ops.delete(bm, geom=[f for f in bm.faces if f not in keep],
-                     context="FACES_ONLY")
+    total = sum(a for a, _ in comps)
+    if total <= 0.0:
+        return 0.0
+    drop = [f for a, c in comps if a < min_fraction * total for f in c]
+    if not drop:
+        return 0.0
+    bmesh.ops.delete(bm, geom=drop, context="FACES_ONLY")
     _delete_loose(bm)
-    total = sum(comps)
-    return (total - best_area) / total if total > 0.0 else 0.0
+    return sum(a for a, c in comps if a < min_fraction * total) / total
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +551,20 @@ class FlatSheet:
         a, b, c = self.tris_uv[i]
         pa, pb, pc = self.tris_pos[i]
         na, nb, nc = self.tris_nrm[i]
+        if abs((b - a).cross(c - a).z) <= 1e-12 * max((b - a).length_squared, 1e-30):
+            # Collapsed in flat space: no way to interpolate, use the corner.
+            k = min(range(3), key=lambda j: ((a, b, c)[j] - p).length_squared)
+            nrm = (na, nb, nc)[k].normalized()
+            return (pa, pb, pc)[k].copy(), nrm if nrm.length > 0.5 else Vector((0.0, 0.0, 1.0))
+        if hit[3] > 0.0:
+            # Outside the sheet: extrapolate only a little past the nearest
+            # triangle. A thin triangle on the border would fling the point
+            # far away, so far outside use the nearest point on it instead.
+            area = (b - a).cross(c - a).z
+            wts = ((b - p).cross(c - p).z / area, (c - p).cross(a - p).z / area,
+                   (a - p).cross(b - p).z / area)
+            if min(wts) < -0.5:
+                p = hit[0]
         pos = barycentric_transform(p, a, b, c, pa, pb, pc)
         nrm = barycentric_transform(p, a, b, c, na, nb, nc)
         if nrm.length_squared < 1e-20:
@@ -598,9 +843,37 @@ def inside_tolerance(sheet, rib_width):
     return max(1e-3 * rib_width, 1e-6 * max(u1 - u0, v1 - v0))
 
 
+def lattice_repeat(pattern, width, height, rotation=0.0):
+    """Shortest lattice vector along +U (its length), or None when the
+    rotated lattice has none: the pattern's repeat length around a ring."""
+    a, b = _rotated_vectors(pattern, width, height, rotation)
+    best = None
+    for i in range(-8, 9):
+        for j in range(-8, 9):
+            if i == 0 and j == 0:
+                continue
+            w = a * i + b * j
+            if w.x > 0.0 and abs(w.y) < 1e-6 * max(width, height) * 8:
+                if best is None or w.x < best:
+                    best = w.x
+    return best
+
+
+def _rotated_vectors(pattern, width, height, rotation):
+    a, b = pattern_vectors(pattern, width, height)
+    if rotation:
+        c, s_ = math.cos(rotation), math.sin(rotation)
+        a = Vector((a.x * c - a.y * s_, a.x * s_ + a.y * c))
+        b = Vector((b.x * c - b.y * s_, b.x * s_ + b.y * c))
+    return a, b
+
+
 def build_lattice(sheet, pattern, width, height, rib_width, segments,
-                  offset=(0.0, 0.0), max_faces=DEFAULT_FACE_LIMIT, detail=None):
-    """Return (flat_verts, quads) of the quad-only pattern covering the sheet.
+                  offset=(0.0, 0.0), max_faces=DEFAULT_FACE_LIMIT, detail=None,
+                  rotation=0.0, period=None):
+    """Return (flat_verts, quads, corner_flat) of the quad-only pattern
+    covering the sheet. corner_flat holds every quad's corners in flat space
+    (they differ from flat_verts across the seam of a periodic sheet).
 
     The lattice is made of nodes (one quad where ribs meet) and ribs (a strip
     one quad wide between two nodes). A rib only shares its two end edges with
@@ -610,8 +883,12 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
     Cells touching the sheet are kept. Corners that fall outside are moved
     onto the sheet's border, so every rib ends flush with the edge instead of
     sticking out past it.
+
+    With `period` (a PeriodicSheet's period), the lattice repeats every
+    `period` along U: nodes one period apart are the same node, so the
+    pattern closes on itself around a ring.
     """
-    a, b = pattern_vectors(pattern, width, height)
+    a, b = _rotated_vectors(pattern, width, height, rotation)
     det = a.x * b.y - a.y * b.x
     area = abs(det)
     ws = rib_width * b.length / area
@@ -628,6 +905,25 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
 
     def uv_of(s, t):
         return a.x * s + b.x * t + ou, a.y * s + b.y * t + ov
+
+    if period:
+        s0, t0 = to_st(ou, ov)
+        s1, t1 = to_st(ou + period, ov)
+        dk, dm = round(s1 - s0), round(t1 - t0)
+        if abs(s1 - s0 - dk) > 1e-4 or abs(t1 - t0 - dm) > 1e-4:
+            raise WireError("Internal error: the ring length is not a whole number of cells")
+
+        def shift_of(k, m):
+            return math.floor(uv_of(k, m)[0] / period + 1e-9)
+    else:
+        dk = dm = 0
+
+        def shift_of(k, m):
+            return 0
+
+    def canon(k, m):
+        j = shift_of(k, m)
+        return (k - j * dk, m - j * dm), j
 
     u0, v0, u1, v1 = sheet.bounds
     corners = [to_st(u, v) for u in (u0, u1) for v in (v0, v1)]
@@ -646,7 +942,7 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
     # Anything farther than this from a node centre belongs to no rib of it.
     reach = max(a.length, b.length) + rib_width
 
-    st = {}           # vertex key -> lattice (s, t)
+    st = {}           # vertex key -> lattice (s, t), in the first period
     inside_cache = {}
 
     def is_in(key):
@@ -656,21 +952,26 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
             inside_cache[key] = r
         return r
 
-    def node_key(k, m, ds, dt):
-        key = ("n", k, m, ds, dt)
+    def node_corner(k, m, ds, dt):
+        """(key, raw lattice coords) of one corner of node (k, m)."""
+        raw = (k + (hs if ds else -hs), m + (ht if dt else -ht))
+        (kc, mc), j = canon(k, m)
+        key = ("n", kc, mc, ds, dt)
         if key not in st:
-            st[key] = (k + (hs if ds else -hs), m + (ht if dt else -ht))
-        return key
+            st[key] = (raw[0] - j * dk, raw[1] - j * dm)
+        return key, raw
 
     def node_quad(k, m):
-        return (node_key(k, m, 0, 0), node_key(k, m, 1, 0),
-                node_key(k, m, 1, 1), node_key(k, m, 0, 1))
+        return [node_corner(k, m, 0, 0), node_corner(k, m, 1, 0),
+                node_corner(k, m, 1, 1), node_corner(k, m, 0, 1)]
 
     kept = []
     kept_nodes = set()
     near = set()
     for k in range(smin, smax + 1):
         for m in range(tmin, tmax + 1):
+            if shift_of(k, m) != 0:
+                continue  # another period's copy of a node handled here
             c0 = uv_of(k, m)
             if not sheet.inside(*c0, reach):
                 continue
@@ -683,34 +984,36 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
                     rail = []
                     for i in range(n + 1):
                         if i == 0:
-                            key = (node_key(k, m, 1, side) if axis == 0
-                                   else node_key(k, m, side, 1))
+                            corner = (node_corner(k, m, 1, side) if axis == 0
+                                      else node_corner(k, m, side, 1))
                         elif i == n:
-                            key = (node_key(k1, m1, 0, side) if axis == 0
-                                   else node_key(k1, m1, side, 0))
+                            corner = (node_corner(k1, m1, 0, side) if axis == 0
+                                      else node_corner(k1, m1, side, 0))
                         else:
                             key = ("r", axis, k, m, i, side)
                             f = i / n
                             if axis == 0:
-                                st[key] = (k + hs + (1.0 - ws) * f, m + (ht if side else -ht))
+                                raw = (k + hs + (1.0 - ws) * f, m + (ht if side else -ht))
                             else:
-                                st[key] = (k + (hs if side else -hs), m + ht + (1.0 - wt) * f)
-                        rail.append(key)
+                                raw = (k + (hs if side else -hs), m + ht + (1.0 - wt) * f)
+                            st[key] = raw
+                            corner = (key, raw)
+                        rail.append(corner)
                     rails.append(rail)
                 r0, r1 = rails
                 for i in range(n):
-                    q = (r0[i], r0[i + 1], r1[i + 1], r1[i])
-                    if any(is_in(x) for x in q):
+                    q = [r0[i], r0[i + 1], r1[i + 1], r1[i]]
+                    if any(is_in(c[0]) for c in q):
                         kept.append(q)
                         # Never let two ribs touch only at a corner: keep the
                         # node at the end of every kept rib piece.
                         if i == 0:
                             kept_nodes.add((k, m))
                         if i == n - 1:
-                            kept_nodes.add((k1, m1))
+                            kept_nodes.add(canon(k1, m1)[0])
     for (k, m) in near:
         q = node_quad(k, m)
-        if (k, m) in kept_nodes or any(is_in(x) for x in q):
+        if (k, m) in kept_nodes or any(is_in(c[0]) for c in q):
             kept.append(q)
     for (k, m) in kept_nodes - near:
         kept.append(node_quad(k, m))
@@ -730,6 +1033,13 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
             pos[key] = p
         return p
 
+    def corner_flat(key, raw):
+        # The canonical position, moved to where this quad sees the corner.
+        p = position(key)
+        cu, cv = uv_of(*st[key])
+        ru, rv = uv_of(*raw)
+        return (p[0] + ru - cu, p[1] + rv - cv)
+
     def quad_area(ps):
         return 0.5 * abs(sum(ps[k][0] * ps[(k + 1) % 4][1] - ps[(k + 1) % 4][0] * ps[k][1]
                              for k in range(4)))
@@ -737,26 +1047,30 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
     index = {}
     verts = []
     quads = []
-    for ids in kept:
-        ps = [position(k) for k in ids]
-        full = quad_area([uv_of(*st[k]) for k in ids])
+    corners_out = []
+    for q in kept:
+        ps = [corner_flat(*c) for c in q]
+        full = quad_area([uv_of(*c[1]) for c in q])
         if full <= 0.0 or quad_area(ps) < 0.15 * full:
             continue  # cell almost entirely outside: drop the sliver
         if any(math.dist(ps[k], ps[(k + 1) % 4]) < tol for k in range(4)):
             continue
-        q = []
-        for k, p in zip(ids, ps):
-            n = index.get(k)
+        ids = []
+        for (key, _raw) in q:
+            n = index.get(key)
             if n is None:
                 n = len(verts)
-                index[k] = n
-                verts.append(p)
-            q.append(n)
-        quads.append(tuple(q))
+                index[key] = n
+                verts.append(position(key))
+            ids.append(n)
+        if len(set(ids)) < 4:
+            continue  # a cell meeting itself around a very short ring
+        quads.append(tuple(ids))
+        corners_out.append(ps)
     if not quads:
         raise WireError("The pattern cells are larger than the surface")
     _split_corner_contacts(verts, quads)
-    return verts, quads
+    return verts, quads, corners_out
 
 
 def _split_corner_contacts(verts, quads):
@@ -873,19 +1187,27 @@ def _smooth_2d(pts, cyclic, iterations):
 # ---------------------------------------------------------------------------
 
 def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
-                      name="Wire Mesh"):
+                      name="Wire Mesh", corner_flat=None):
     """Map flat vertices onto the surface and extrude them to a closed solid.
 
     `offset` is the distance of the bottom face from the surface along the
-    normal (use -depth/2 to centre the ribs on the surface).
+    normal (use -depth/2 to centre the ribs on the surface). `corner_flat`
+    gives each quad's corners in flat space when they differ from
+    `flat_verts` (across the seam of a periodic sheet).
     """
+    if corner_flat is None:
+        corner_flat = [[flat_verts[x] for x in q] for q in quads]
     # Give every quad the same (counter-clockwise) winding in flat space.
-    oriented = []
-    for q in quads:
-        ps = [flat_verts[x] for x in q]
+    oriented, oriented_flat = [], []
+    for q, ps in zip(quads, corner_flat):
         area2 = sum(ps[k][0] * ps[(k + 1) % 4][1] - ps[(k + 1) % 4][0] * ps[k][1]
                     for k in range(4))
-        oriented.append(q if area2 >= 0.0 else tuple(reversed(q)))
+        if area2 >= 0.0:
+            oriented.append(q)
+            oriented_flat.append(list(ps))
+        else:
+            oriented.append(tuple(reversed(q)))
+            oriented_flat.append(list(reversed(ps)))
     quads = oriented
 
     bottom, top = [], []
@@ -905,26 +1227,30 @@ def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
             edge_count[key] = edge_count.get(key, 0) + 1
 
     faces, face_uv = [], []
-    for q in quads:
+    for q, ps in zip(quads, oriented_flat):
         faces.append(tuple(nv + x for x in q))                     # top
-        face_uv.append([flat_verts[x] for x in q])
+        face_uv.append(list(ps))
         faces.append(tuple(reversed(q)))                            # bottom
-        face_uv.append([flat_verts[x] for x in reversed(q)])
+        face_uv.append(list(reversed(ps)))
         for k in range(4):
             a, b = q[k], q[(k + 1) % 4]
             key = (a, b) if a < b else (b, a)
             if edge_count[key] == 1:
                 faces.append((a, b, nv + b, nv + a))               # side
-                ua, ub = flat_verts[a], flat_verts[b]
+                ua, ub = ps[k], ps[(k + 1) % 4]
                 length = math.hypot(ub[0] - ua[0], ub[1] - ua[1])
                 face_uv.append([(0.0, 0.0), (length, 0.0),
                                 (length, depth), (0.0, depth)])
 
-    # Make the top faces point away from the surface.
-    q = quads[0]
-    p0, p1, p2 = (top[q[0]], top[q[1]], top[q[2]])
-    _, n_ref = sheet.to_surface(*flat_verts[q[0]])
-    if (p1 - p0).cross(p2 - p0).dot(n_ref) < 0.0:
+    # Make the top faces point away from the surface: a vote over a spread
+    # of quads, so one odd quad (on a seam or a fold) can't turn it inside out.
+    votes = 0.0
+    step = max(1, len(quads) // 400)
+    for q in quads[::step]:
+        p0, p1, p2 = (top[q[0]], top[q[1]], top[q[2]])
+        _, n_ref = sheet.to_surface(*flat_verts[q[0]])
+        votes += 1.0 if (p1 - p0).cross(p2 - p0).dot(n_ref) >= 0.0 else -1.0
+    if votes < 0.0:
         faces = [tuple(reversed(f)) for f in faces]
         face_uv = [list(reversed(f)) for f in face_uv]
 
@@ -1096,7 +1422,7 @@ class _Scaled:
     """The settings with every millimetre value converted to Blender units,
     and the pattern scale applied to the pattern sizes."""
 
-    MM_FIELDS = ("cell_width", "cell_height", "rib_width", "rib_depth",
+    MM_FIELDS = ("seam_gap", "cell_width", "cell_height", "rib_width", "rib_depth",
                  "surface_gap", "frame_radius", "merge_distance", "band_width",
                  "band_thickness", "trim_distance", "offset_x", "offset_y",
                  "weft_diameter")
@@ -1159,48 +1485,62 @@ def generate(obj, settings):
     res = Result()
     bm = extract_region(obj, depsgraph, s.region_mode, s.material_name,
                         s.side_mode, s.merge_distance, trim, weight_group, res.notes,
-                        getattr(s, "trim_axis", "AUTO"))
+                        getattr(s, "trim_axis", "AUTO"), getattr(s, "seam_gap", 0.0))
     max_faces = int(getattr(s, "face_limit", DEFAULT_FACE_LIMIT / 1e6) * 1e6)
+    from . import wrap  # imported here: wrap imports from core
+    woven = is_woven(s.pattern)
+    detail = Detail(None, detail_mode, s.segments,
+                    getattr(s, "segments_min", 1), getattr(s, "segments_max", 4),
+                    getattr(s, "detail_angle", math.radians(10.0)))
+    wires, edges = [], []
     try:
-        sheet = flatten(bm, s.unwrap_iterations, rotation=s.pattern_rotation)
-        detail = Detail(sheet, detail_mode, s.segments,
-                        getattr(s, "segments_min", 1), getattr(s, "segments_max", 4),
-                        getattr(s, "detail_angle", math.radians(10.0)))
-        if is_woven(s.pattern):
-            from . import weave  # imported here: weave imports from core
-            res.wire_mesh = weave.build_weave(
-                sheet, s.pattern, s.cell_width, s.cell_height, s.rib_width,
-                s.weft_diameter, s.strand_count, s.wire_sides, detail,
-                relief=(s.mode == "RELIEF"), gap=s.surface_gap,
-                offset=(s.offset_x, s.offset_y), name=f"{obj.name} Wire",
-                max_faces=max_faces)
-        else:
-            flat_verts, quads = build_lattice(
-                sheet, s.pattern, s.cell_width, s.cell_height, s.rib_width,
-                detail.max_segments, offset=(s.offset_x, s.offset_y), detail=detail,
-                max_faces=max_faces)
-            if s.mode == "RELIEF":
-                offset = s.surface_gap
-            else:
-                offset = -s.rib_depth / 2 + s.surface_gap
-            res.wire_mesh = wrap_and_solidify(sheet, flat_verts, quads, s.rib_depth,
-                                              offset, name=f"{obj.name} Wire")
-        if s.edge_style == "TUBE":
-            res.edge_mesh = build_frame(bm, s.frame_radius, s.frame_sides,
-                                        name=f"{obj.name} Edge")
-        elif s.edge_style == "BAND":
-            step = max(s.band_width * 0.5, min(s.cell_width, s.cell_height) / 3.0)
-            bverts, bquads = build_band(sheet, s.band_width, step)
-            if bverts:
-                if s.mode == "RELIEF":
-                    boff = s.surface_gap - s.band_thickness * 0.1
-                else:
-                    boff = -s.band_thickness / 2 + s.surface_gap
-                res.edge_mesh = wrap_and_solidify(sheet, bverts, bquads,
-                                                  s.band_thickness, boff,
-                                                  name=f"{obj.name} Edge")
+        up = trim_up_axis(bm, obj, getattr(s, "trim_axis", "AUTO"))
+        wrap_on = getattr(s, "wrap_mode", "AUTO") == "AUTO"
+        repeat, why_not = _wrap_repeat(s, woven)
+        if wrap_on and repeat is None:
+            wrap_on = False
+        parts = wrap.split_parts(bm, up, wrap_on)
+        if why_not and any(kind == "RING" for kind, _ in parts):
+            res.notes.append(why_not)
+        total_area = sum(f.calc_area() for f in bm.faces) or 1.0
+        for kind, faces in parts:
+            part = wrap.sub_bmesh(bm, faces)
+            try:
+                share = sum(f.calc_area() for f in part.faces) / total_area
+                limit = max(1000, int(max_faces * share * 1.5))
+                sheet, lattice_rot, notes = _part_sheet(wrap, part, kind, s, up, repeat)
+                res.notes.extend(n for n in notes if n not in res.notes)
+                detail.sheet = sheet
+                detail._normals = {}
+                try:
+                    wire = _build_part(sheet, s, detail, woven, lattice_rot,
+                                       f"{obj.name} Wire", limit)
+                except TooDense as exc:
+                    # Report for the whole object against the user's limit.
+                    raise TooDense(int(exc.estimate / max(share, 1e-6)), max_faces) from None
+                if wire is not None:
+                    wires.append(wire)
+                edge = _build_edge(sheet, part, s, f"{obj.name} Edge")
+                if edge is not None:
+                    edges.append(edge)
+            finally:
+                part.free()
+        if not wires:
+            raise WireError("No pattern fits on the surface. Use a smaller cell size.")
+        if sum(len(w.polygons) for w in wires) > max_faces:
+            raise TooDense(sum(len(w.polygons) for w in wires), max_faces)
+        res.wire_mesh = _join_meshes(wires, f"{obj.name} Wire")
+        res.edge_mesh = _join_meshes(edges, f"{obj.name} Edge") if edges else None
     except TooDense as exc:
+        for m in wires + edges:
+            if m.name in bpy.data.meshes:
+                bpy.data.meshes.remove(m)
         raise WireError(_too_dense_message(exc, getattr(settings, "pattern_scale", 100.0))) from None
+    except BaseException:
+        for m in wires + edges:
+            if m.name in bpy.data.meshes:
+                bpy.data.meshes.remove(m)
+        raise
     finally:
         bm.free()
     res.faces = len(res.wire_mesh.polygons)
@@ -1209,6 +1549,98 @@ def generate(obj, settings):
     res.units_label = units_label
     res.detail_info = detail.summary()
     return res
+
+
+def _wrap_repeat(s, woven):
+    """(repeat length around a ring, note) for the pattern; repeat is None
+    when the pattern can't be wrapped around and a flat sheet is used."""
+    if woven:
+        from . import weave
+        order = weave.SPECS[s.pattern]["order"]
+        if s.pattern_rotation:
+            return None, ("Basket Wrap is off because woven patterns can't be rotated "
+                          "around a ring. Set Rotation to 0 to use it.")
+        return s.cell_width * (4 if order == "TWILL" else 2), ""
+    rep = lattice_repeat(s.pattern, s.cell_width, s.cell_height, s.pattern_rotation)
+    if rep is None:
+        return None, ("Basket Wrap is off because this Rotation doesn't repeat around a "
+                      "ring. Use 0 or 90 degrees to use it.")
+    return rep, ""
+
+
+def _part_sheet(wrap, part, kind, s, up, repeat):
+    """(sheet, rotation left for the lattice, notes) for one part."""
+    if kind == "PLANE":
+        sheet = flatten(part, s.unwrap_iterations, rotation=s.pattern_rotation)
+        return wrap.anchor_sheet(sheet, part, up, s.pattern_rotation), 0.0, []
+    if kind == "RING" and repeat is not None:
+        sheet, notes = wrap.ring_sheet(part, up, repeat)
+        return sheet, s.pattern_rotation, notes
+    return flatten(part, s.unwrap_iterations, rotation=s.pattern_rotation), 0.0, []
+
+
+def _build_part(sheet, s, detail, woven, rotation, name, max_faces):
+    period = getattr(sheet, "period", None)
+    if woven:
+        from . import weave  # imported here: weave imports from core
+        return weave.build_weave(
+            sheet, s.pattern, s.cell_width, s.cell_height, s.rib_width,
+            s.weft_diameter, s.strand_count, s.wire_sides, detail,
+            relief=(s.mode == "RELIEF"), gap=s.surface_gap,
+            offset=(s.offset_x, s.offset_y), name=name, max_faces=max_faces,
+            period=period)
+    try:
+        flat_verts, quads, corners = build_lattice(
+            sheet, s.pattern, s.cell_width, s.cell_height, s.rib_width,
+            detail.max_segments, offset=(s.offset_x, s.offset_y), detail=detail,
+            max_faces=max_faces, rotation=rotation, period=period)
+    except WireError as exc:
+        if "larger than the surface" in str(exc):
+            return None  # a part too small for even one cell
+        raise
+    if s.mode == "RELIEF":
+        offset = s.surface_gap
+    else:
+        offset = -s.rib_depth / 2 + s.surface_gap
+    return wrap_and_solidify(sheet, flat_verts, quads, s.rib_depth, offset,
+                             name=name, corner_flat=corners)
+
+
+def _build_edge(sheet, part, s, name):
+    if s.edge_style == "TUBE":
+        return build_frame(part, s.frame_radius, s.frame_sides, name=name)
+    if s.edge_style == "BAND":
+        step = max(s.band_width * 0.5, min(s.cell_width, s.cell_height) / 3.0)
+        bverts, bquads = build_band(sheet, s.band_width, step)
+        if bverts:
+            if s.mode == "RELIEF":
+                boff = s.surface_gap - s.band_thickness * 0.1
+            else:
+                boff = -s.band_thickness / 2 + s.surface_gap
+            return wrap_and_solidify(sheet, bverts, bquads, s.band_thickness, boff,
+                                     name=name)
+    return None
+
+
+def _join_meshes(meshes, name):
+    """One mesh from several, keeping UVs and sharp edges. The inputs are
+    removed."""
+    meshes = [m for m in meshes if m is not None]
+    if not meshes:
+        return None
+    if len(meshes) == 1:
+        meshes[0].name = name
+        return meshes[0]
+    bm = bmesh.new()
+    for m in meshes:
+        bm.from_mesh(m)
+    out = bpy.data.meshes.new(name)
+    bm.to_mesh(out)
+    bm.free()
+    for m in meshes:
+        bpy.data.meshes.remove(m)
+    out.update()
+    return out
 
 
 def _too_dense_message(exc, scale):

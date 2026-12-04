@@ -74,6 +74,16 @@ class WireMeshSettings(bpy.types.PropertyGroup):
                                precision=3,
                                description="Extra distance from the surface along its normal (millimetres)")
 
+    wrap_mode: EnumProperty(
+        name="Wrap",
+        items=(("AUTO", "Basket Wrap",
+                "Walls that go all the way around (a bin or basket) get the pattern wrapped "
+                "around them with a whole number of cells, so it closes with no seam. "
+                "Flat bottoms get a straight pattern"),
+               ("FLAT", "Flat Sheet", "Unwrap every part as one flat sheet")),
+        default="AUTO",
+        description="How the pattern is laid onto the surface")
+
     # Region
     region_mode: EnumProperty(
         name="Region",
@@ -106,7 +116,7 @@ class WireMeshSettings(bpy.types.PropertyGroup):
         items=(("NONE", "None", "Ribs end flush at the edge"),
                ("TUBE", "Round Tube", "A round rim along the edge, like rolled wire"),
                ("BAND", "Flat Band", "A flat band along the edge, lying on the surface")),
-        default="TUBE")
+        default="NONE")
     frame_radius: _mm("Tube Radius", 3.0, 0.05, 20.0, "Radius of the rim tube")
     frame_sides: IntProperty(name="Tube Sides", default=12, min=4, max=64)
     band_width: _mm("Band Width", 5.0, 0.1, 50.0, "Width of the flat band")
@@ -121,6 +131,9 @@ class WireMeshSettings(bpy.types.PropertyGroup):
         default="AUTO")
     unwrap_iterations: IntProperty(name="Flatten Iterations", default=20, min=1, max=200)
     merge_distance: _mm("Weld Distance", 0.01, 0.0, 1.0, "Weld split vertices closer than this")
+    seam_gap: _mm("Close Gaps", 6.0, 0.0, 30.0,
+                  "Stitch open edges running side by side closer than this, such as the seam "
+                  "of a rolled sheet-metal bin that the CAD model leaves open. 0 turns it off")
     hide_source: BoolProperty(name="Hide Source", default=True,
                               description="Hide the source object in the viewport and in renders")
 
@@ -144,10 +157,10 @@ SETTING_FIELDS = (
     "pattern", "cell_width", "cell_height", "rib_width", "rib_depth", "pattern_scale",
     "weft_diameter", "strand_count", "wire_sides", "detail_mode", "segments_min",
     "segments_max", "detail_angle", "detail_group",
-    "segments", "pattern_rotation", "offset_x", "offset_y", "mode", "surface_gap",
+    "segments", "pattern_rotation", "offset_x", "offset_y", "mode", "surface_gap", "wrap_mode",
     "region_mode", "material_name", "side_mode", "trim_top", "trim_axis", "trim_distance",
     "edge_style", "frame_radius", "frame_sides", "band_width", "band_thickness",
-    "units", "unwrap_iterations", "merge_distance", "hide_source", "preset_name",
+    "units", "unwrap_iterations", "merge_distance", "seam_gap", "hide_source", "preset_name",
     "face_limit",
 )
 

@@ -230,6 +230,7 @@ class WIREMESH_PT_placement(_Sub, bpy.types.Panel):
     def draw(self, context):
         layout = self.setup()
         s, _, src = _context_info(context)
+        layout.prop(s, "wrap_mode")
         layout.prop(s, "mode")
         layout.prop(s, "surface_gap", text="Surface Offset (mm)")
         layout.prop(s, "region_mode")
@@ -271,6 +272,7 @@ class WIREMESH_PT_advanced(_Sub, bpy.types.Panel):
         layout.prop(s, "units")
         layout.prop(s, "unwrap_iterations")
         layout.prop(s, "merge_distance", text="Weld Distance (mm)")
+        layout.prop(s, "seam_gap", text="Close Gaps (mm)")
         layout.prop(s, "face_limit")
         if wire is not None:
             layout.operator("wire_mesh.copy_to_defaults", icon="COPYDOWN")

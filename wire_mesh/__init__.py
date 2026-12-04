@@ -7,18 +7,19 @@
 if "core" in locals():
     import importlib
 
-    from . import core, weave, props, presets, previews, operators, ui
+    from . import core, weave, wrap, props, presets, previews, operators, ui
 
     # Order matters: each module is reloaded after the ones it imports from.
     core = importlib.reload(core)
     weave = importlib.reload(weave)
+    wrap = importlib.reload(wrap)
     props = importlib.reload(props)
     presets = importlib.reload(presets)
     previews = importlib.reload(previews)
     operators = importlib.reload(operators)
     ui = importlib.reload(ui)
 else:
-    from . import core, weave, props, presets, previews, operators, ui
+    from . import core, weave, wrap, props, presets, previews, operators, ui
 
 import bpy
 

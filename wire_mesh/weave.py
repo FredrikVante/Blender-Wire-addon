@@ -95,8 +95,13 @@ class _Profile:
 
 def build_weave(sheet, pattern, spacing_u, spacing_v, d_warp, d_weft, strands,
                 sides, detail, relief=False, gap=0.0, offset=(0.0, 0.0),
-                name="Wire Mesh", max_faces=DEFAULT_FACE_LIMIT):
-    """Return a new quad-only mesh of woven wire covering the sheet."""
+                name="Wire Mesh", max_faces=DEFAULT_FACE_LIMIT, period=None):
+    """Return a new quad-only mesh of woven wire covering the sheet.
+
+    With `period` (a PeriodicSheet wrapped around a ring), the weave repeats
+    every `period` along U: each warp wire is made once, and weft wires go
+    once around, closing on themselves where the whole loop is on the sheet.
+    """
     spec = SPECS[pattern]
     d_weft = d_weft if d_weft > 0.0 else d_warp
     count = max(1, int(strands)) if spec.get("stranded") else 1
@@ -147,6 +152,14 @@ def build_weave(sheet, pattern, spacing_u, spacing_v, d_warp, d_weft, strands,
     def strand_offsets(d):
         return [(k - (count - 1) * 0.5) * d for k in range(count)]
 
+    turns = 0
+    if period:
+        turns = round(period / spacing_u)
+        if abs(turns * spacing_u - period) > 1e-6 * period or turns % (4 if order == "TWILL" else 2):
+            raise WireError("Internal error: the ring length is not a whole number of repeats")
+        # One period of warp wires; the weft runs once around.
+        i0 = math.ceil((0.0 - ou) / spacing_u - 1e-9)
+        i1 = i0 + turns - 1
     for i in range(i0, i1 + 1):
         c = ou + i * spacing_u
         heights = {j: (a_warp if warp_over(order, i, j) else -a_warp) for j in range(j0, j1 + 1)}
@@ -155,18 +168,27 @@ def build_weave(sheet, pattern, spacing_u, spacing_v, d_warp, d_weft, strands,
               flat=lambda x, cc: (cc, x))
     for j in range(j0, j1 + 1):
         c = ov + j * spacing_v
-        heights = {i: (-a_weft if warp_over(order, i, j) else a_weft) for i in range(i0, i1 + 1)}
-        _wire(sheet, mesh, detail, prof_weft, heights, i0, i1, ou, spacing_u,
+        if period:
+            k0, k1 = i0, i0 + turns
+            hi = i0 + 2 * turns
+        else:
+            k0, k1 = i0, i1
+            hi = i1
+        heights = {i: (-a_weft if warp_over(order, i, j) else a_weft) for i in range(k0, hi + 1)}
+        _wire(sheet, mesh, detail, prof_weft, heights, k0, k1, ou, spacing_u,
               c, strand_offsets(d_weft), d_weft * 0.5, base, tol_w,
-              flat=lambda x, cc: (x, cc))
+              flat=lambda x, cc: (x, cc), period=period)
     if not mesh.faces:
         raise WireError("No wire fits on the surface. Use a smaller spacing.")
     return mesh.to_mesh(name)
 
 
 def _wire(sheet, mesh, detail, prof, heights, k0, k1, x0, pitch, c, strand_offs,
-          radius, base, tol, flat):
-    """Add one wire (or one strand bundle) running along x at cross position c."""
+          radius, base, tol, flat, period=None):
+    """Add one wire (or one strand bundle) running along x at cross position c.
+
+    With `period`, x0 + k0 * pitch .. x0 + k1 * pitch is once around a ring
+    and `heights` covers two turns (k0 .. k0 + 2 * (k1 - k0))."""
     reach = pitch + radius * 2.0
 
     # Sample the centre line once; all strands of a bundle share it.
@@ -183,8 +205,10 @@ def _wire(sheet, mesh, detail, prof, heights, k0, k1, x0, pitch, c, strand_offs,
             xs.append(xa + t * pitch)
     xs.append(x0 + k1 * pitch)
 
+    k_last = k1 - 1 if not period else k0 + 2 * (k1 - k0) - 1
+
     def height(x):
-        k = min(max(math.floor((x - x0) / pitch), k0), k1 - 1)
+        k = min(max(math.floor((x - x0) / pitch), k0), k_last)
         xa = x0 + k * pitch
         t = min(max((x - xa) / pitch, 0.0), 1.0)
         return prof.height(t, heights[k], heights[k + 1])
@@ -205,9 +229,26 @@ def _wire(sheet, mesh, detail, prof, heights, k0, k1, x0, pitch, c, strand_offs,
                     xb = xm
             return xa
 
+        seq = xs
+        if period:
+            loop = xs[:-1]
+            flags = [is_in(x) for x in loop]
+            if all(flags):
+                # All the way around on the sheet: one closed ring of wire.
+                centre, normals = [], []
+                for x in loop:
+                    p, n = sheet.to_surface(*flat(x, cc))
+                    centre.append(p + n * (base + height(x)))
+                    normals.append(n)
+                mesh.add_tube(centre, normals, radius, closed=True)
+                continue
+            # Start where the wire is off the sheet, so no run is cut in two.
+            o = flags.index(False)
+            seq = loop[o:] + [x + period for x in loop[:o + 1]]
+
         runs, run = [], None
         prev = None
-        for x in xs:
+        for x in seq:
             inside = is_in(x)
             if inside and run is None:
                 run = []
@@ -260,7 +301,7 @@ class _TubeMesh:
         self.faces = []
         self.uvs = []
 
-    def add_tube(self, centre, normals, radius):
+    def add_tube(self, centre, normals, radius, closed=False):
         k = self.sides
         n = len(centre)
         base = len(self.verts)
@@ -270,7 +311,10 @@ class _TubeMesh:
         for a in range(1, n):
             arc.append(arc[-1] + (centre[a] - centre[a - 1]).length)
         for a in range(n):
-            t = centre[min(a + 1, n - 1)] - centre[max(a - 1, 0)]
+            if closed:
+                t = centre[(a + 1) % n] - centre[a - 1]
+            else:
+                t = centre[min(a + 1, n - 1)] - centre[max(a - 1, 0)]
             if t.length_squared < 1e-30:
                 t = Vector((1.0, 0.0, 0.0))
             t.normalize()
@@ -286,13 +330,18 @@ class _TubeMesh:
 
         circ = 2.0 * math.pi * radius
         v0 = 0.0
-        for a in range(n - 1):
-            ra, rb = base + a * k, base + (a + 1) * k
+        if closed:
+            arc.append(arc[-1] + (centre[0] - centre[-1]).length)
+        for a in range(n if closed else n - 1):
+            ra, rb = base + a * k, base + ((a + 1) % n) * k
             for q in range(k):
                 q1 = (q + 1) % k
                 self.faces.append((ra + q, ra + q1, rb + q1, rb + q))
                 va, vb = v0 + circ * q / k, v0 + circ * (q + 1) / k
                 self.uvs.append(((arc[a], va), (arc[a], vb), (arc[a + 1], vb), (arc[a + 1], va)))
+
+        if closed:
+            return
 
         # Flat end caps as a fan of quads (k is even).
         def cap_uv(q, u_shift):
