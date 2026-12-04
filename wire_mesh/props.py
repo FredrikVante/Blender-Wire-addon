@@ -2,6 +2,8 @@
 """Settings stored on the scene (defaults for new wire meshes) and on every
 generated wire object (so it can be rebuilt later)."""
 
+import math
+
 import bpy
 from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty,
                        PointerProperty, StringProperty)
@@ -17,15 +19,45 @@ def _mm(name, default, minimum, soft_max, description):
 class WireMeshSettings(bpy.types.PropertyGroup):
     # Pattern
     pattern: EnumProperty(name="Pattern", items=core.PATTERNS, default="DIAMOND")
-    cell_width: _mm("Cell Width", 6.0, 0.05, 100.0, "Cell width; for diamonds, the horizontal diagonal")
-    cell_height: _mm("Cell Height", 4.0, 0.05, 100.0, "Cell height; for diamonds, the vertical diagonal")
-    rib_width: _mm("Rib Width", 0.6, 0.01, 10.0, "Width of each rib, seen from the front")
+    cell_width: _mm("Cell Width", 6.0, 0.05, 100.0, "Cell width; for diamonds, the horizontal diagonal; "
+                     "for weaves, the distance between warp wires")
+    cell_height: _mm("Cell Height", 4.0, 0.05, 100.0, "Cell height; for diamonds, the vertical diagonal; "
+                      "for weaves, the distance between weft wires")
+    rib_width: _mm("Rib Width", 0.6, 0.01, 10.0, "Width of each rib, seen from the front; for weaves, the warp wire diameter")
     rib_depth: _mm("Rib Depth", 0.5, 0.01, 10.0, "Thickness of the ribs into the wall")
     pattern_scale: FloatProperty(
         name="Scale", default=100.0, min=5.0, soft_max=400.0, subtype="PERCENTAGE",
         description="Scales cell size and rib width together, keeping the proportions")
-    segments: IntProperty(name="Rib Segments", default=3, min=1, max=16,
-                          description="Subdivisions along each rib, so ribs bend smoothly over curves")
+    weft_diameter: _mm("Weft Diameter", 0.0, 0.0, 10.0,
+                       "Diameter of the weft (cross) wires of a weave; 0 uses the warp diameter")
+    strand_count: IntProperty(name="Wires per Strand", default=6, min=2, max=16,
+                              description="Parallel wires side by side in each strand (Stranded pattern)")
+    wire_sides: IntProperty(name="Wire Sides", default=8, min=4, max=32,
+                            description="Sides around each round wire of a weave (rounded up to even)")
+
+    # Detail
+    detail_mode: EnumProperty(
+        name="Detail",
+        items=(("FIXED", "Fixed", "The same number of segments everywhere"),
+               ("AUTO", "Auto (Curvature)",
+                "More segments where the surface bends, fewer on flat parts"),
+               ("WEIGHT", "Weight Paint",
+                "Paint where you want more segments on the source object")),
+        default="AUTO",
+        description="How many segments each rib, or each wire between crossings, gets")
+    segments: IntProperty(name="Segments", default=3, min=1, max=16,
+                          description="Subdivisions along each rib (or wire span), so it bends smoothly over curves")
+    segments_min: IntProperty(name="Min Segments", default=1, min=1, max=16,
+                              description="Segments on flat or unpainted parts")
+    segments_max: IntProperty(name="Max Segments", default=4, min=1, max=16,
+                              description="Segments on strongly curved or fully painted parts")
+    detail_angle: FloatProperty(name="Angle per Segment", default=math.radians(10.0),
+                                min=math.radians(1.0), max=math.radians(90.0), subtype="ANGLE",
+                                description="Add one segment for every this much the surface "
+                                            "bends under a rib. Smaller is smoother")
+    detail_group: StringProperty(name="Vertex Group", default="Wire Detail",
+                                 description="Vertex group on the source object that holds the "
+                                             "painted detail (weight 1 = max segments)")
     pattern_rotation: FloatProperty(name="Rotation", default=0.0, subtype="ANGLE")
     offset_x: FloatProperty(name="Offset X", default=0.0, soft_min=-50.0, soft_max=50.0, precision=3,
                             description="Slide the pattern sideways on the surface (millimetres)")
@@ -93,6 +125,8 @@ class WireMeshSettings(bpy.types.PropertyGroup):
 
 SETTING_FIELDS = (
     "pattern", "cell_width", "cell_height", "rib_width", "rib_depth", "pattern_scale",
+    "weft_diameter", "strand_count", "wire_sides", "detail_mode", "segments_min",
+    "segments_max", "detail_angle", "detail_group",
     "segments", "pattern_rotation", "offset_x", "offset_y", "mode", "surface_gap",
     "region_mode", "material_name", "side_mode", "trim_top", "trim_distance",
     "edge_style", "frame_radius", "frame_sides", "band_width", "band_thickness",
@@ -115,6 +149,22 @@ def wire_object_for(ob):
         if other.wire_mesh.is_wire and other.wire_mesh.edge_object == ob:
             return other
     return None
+
+
+def wires_on(source):
+    """Wire objects built on `source`."""
+    return [o for o in bpy.data.objects if o.wire_mesh.is_wire and o.wire_mesh.source == source]
+
+
+def wire_for_context(ob):
+    """The wire the panel and operators work on: the active wire (or its
+    edge), or, while painting detail on a source object, its wire."""
+    wire = wire_object_for(ob)
+    if wire is None and ob is not None and ob.mode == "WEIGHT_PAINT":
+        wires = wires_on(ob)
+        if wires:
+            wire = wires[0]
+    return wire
 
 
 def register():

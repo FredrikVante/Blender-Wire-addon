@@ -3,12 +3,12 @@ import bpy
 from bpy.props import StringProperty
 
 from . import core, presets
-from .props import copy_settings, wire_object_for
+from .props import copy_settings, wire_for_context, wire_object_for, wires_on
 
 
 def _target_settings(context):
     """Settings the panel is editing: the active wire's, or the scene defaults."""
-    wire = wire_object_for(context.active_object)
+    wire = wire_for_context(context.active_object)
     return wire.wire_mesh if wire is not None else context.scene.wire_mesh
 
 
@@ -168,7 +168,7 @@ class WIREMESH_OT_apply_preset(bpy.types.Operator):
             self.report({"ERROR"}, f"Preset '{self.name}' not found")
             return {"CANCELLED"}
         presets.apply(_target_settings(context), values)
-        if wire_object_for(context.active_object) is not None:
+        if wire_for_context(context.active_object) is not None:
             self.report({"INFO"}, f"Applied '{self.name}'. Click Rebuild to update the mesh.")
         return {"FINISHED"}
 
@@ -228,6 +228,79 @@ class WIREMESH_OT_set_scene_mm(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class WIREMESH_OT_paint_detail(bpy.types.Operator):
+    """Paint where the wire mesh needs more segments. Opens Weight Paint on the source object"""
+
+    bl_idname = "wire_mesh.paint_detail"
+    bl_label = "Paint Detail"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        wire = wire_object_for(ob)
+        src = wire.wire_mesh.source if wire is not None else ob
+        return src is not None and src.type == "MESH"
+
+    def execute(self, context):
+        ob = context.active_object
+        wire = wire_object_for(ob)
+        s = wire.wire_mesh if wire is not None else context.scene.wire_mesh
+        src = wire.wire_mesh.source if wire is not None else ob
+        if src.name not in context.view_layer.objects:
+            self.report({"ERROR"}, f"'{src.name}' is not in the current view layer")
+            return {"CANCELLED"}
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        name = s.detail_group.strip() or "Wire Detail"
+        s.detail_group = name
+        s.detail_mode = "WEIGHT"
+        vg = src.vertex_groups.get(name) or src.vertex_groups.new(name=name)
+        src.vertex_groups.active_index = vg.index
+
+        src.hide_set(False)
+        if wire is not None:
+            for other in (wire, wire.wire_mesh.edge_object):
+                if other is not None and other.name in context.view_layer.objects:
+                    other.hide_set(True)
+        for o in context.view_layer.objects:
+            o.select_set(False)
+        src.select_set(True)
+        context.view_layer.objects.active = src
+        bpy.ops.object.mode_set(mode="WEIGHT_PAINT")
+        if wire is not None:
+            self.report({"INFO"}, "Paint where you want more segments, then click Rebuild Wire Mesh")
+        else:
+            self.report({"INFO"}, "Paint where you want more segments, then click Add Wire Mesh")
+        return {"FINISHED"}
+
+
+class WIREMESH_OT_finish_paint(bpy.types.Operator):
+    """Leave Weight Paint and rebuild the wire mesh with the painted detail"""
+
+    bl_idname = "wire_mesh.finish_paint"
+    bl_label = "Rebuild Wire Mesh"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        return ob is not None and ob.mode == "WEIGHT_PAINT" and bool(wires_on(ob))
+
+    def execute(self, context):
+        src = context.active_object
+        wire = wire_for_context(src)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        for other in (wire, wire.wire_mesh.edge_object):
+            if other is not None and other.name in context.view_layer.objects:
+                other.hide_set(False)
+        for o in context.view_layer.objects:
+            o.select_set(False)
+        wire.select_set(True)
+        context.view_layer.objects.active = wire
+        return bpy.ops.wire_mesh.rebuild()
+
+
 classes = (
     WIREMESH_OT_generate,
     WIREMESH_OT_rebuild,
@@ -236,4 +309,6 @@ classes = (
     WIREMESH_OT_save_preset,
     WIREMESH_OT_delete_preset,
     WIREMESH_OT_set_scene_mm,
+    WIREMESH_OT_paint_detail,
+    WIREMESH_OT_finish_paint,
 )

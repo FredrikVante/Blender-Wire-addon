@@ -2,13 +2,13 @@
 import bpy
 
 from . import core, presets
-from .props import wire_object_for
+from .props import wire_for_context
 
 
 def _context_info(context):
     """(settings, wire object or None, source object or None)."""
     ob = context.active_object
-    wire = wire_object_for(ob)
+    wire = wire_for_context(ob)
     if wire is not None:
         return wire.wire_mesh, wire, wire.wire_mesh.source
     src = ob if ob is not None and ob.type == "MESH" else None
@@ -79,7 +79,12 @@ class WIREMESH_PT_main(bpy.types.Panel):
 
         col = layout.column()
         col.scale_y = 1.5
-        if wire is not None:
+        if wire is not None and context.active_object is src:
+            info = layout.box().column(align=True)
+            info.label(text="Painting detail on the source", icon="BRUSH_DATA")
+            info.label(text="Red = most segments, blue = fewest")
+            col.operator("wire_mesh.finish_paint", icon="FILE_REFRESH")
+        elif wire is not None:
             col.operator("wire_mesh.rebuild", icon="FILE_REFRESH")
         else:
             col.operator("wire_mesh.generate", icon="MOD_LATTICE")
@@ -111,18 +116,50 @@ class WIREMESH_PT_pattern(_Sub, bpy.types.Panel):
         layout = self.setup()
         s = _context_info(context)[0]
         layout.prop(s, "pattern")
-        col = layout.column(align=True)
-        col.prop(s, "cell_width", text="Cell Width (mm)")
-        col.prop(s, "cell_height", text="Height (mm)")
-        col = layout.column(align=True)
-        col.prop(s, "rib_width", text="Rib Width (mm)")
-        col.prop(s, "rib_depth", text="Depth (mm)")
+        if core.is_woven(s.pattern):
+            col = layout.column(align=True)
+            col.prop(s, "cell_width", text="Warp Spacing (mm)")
+            col.prop(s, "cell_height", text="Weft Spacing (mm)")
+            col = layout.column(align=True)
+            col.prop(s, "rib_width", text="Warp Diameter (mm)")
+            col.prop(s, "weft_diameter", text="Weft Diameter (mm)")
+            if s.pattern == "STRANDED":
+                layout.prop(s, "strand_count")
+            layout.prop(s, "wire_sides")
+        else:
+            col = layout.column(align=True)
+            col.prop(s, "cell_width", text="Cell Width (mm)")
+            col.prop(s, "cell_height", text="Height (mm)")
+            col = layout.column(align=True)
+            col.prop(s, "rib_width", text="Rib Width (mm)")
+            col.prop(s, "rib_depth", text="Depth (mm)")
         layout.prop(s, "pattern_scale")
-        layout.prop(s, "segments")
         layout.prop(s, "pattern_rotation")
         col = layout.column(align=True)
         col.prop(s, "offset_x", text="Offset X (mm)")
         col.prop(s, "offset_y", text="Y (mm)")
+
+
+class WIREMESH_PT_detail(_Sub, bpy.types.Panel):
+    bl_label = "Detail"
+    bl_idname = "WIREMESH_PT_detail"
+
+    def draw(self, context):
+        layout = self.setup()
+        s, _, src = _context_info(context)
+        layout.prop(s, "detail_mode")
+        if s.detail_mode == "FIXED":
+            layout.prop(s, "segments")
+            return
+        col = layout.column(align=True)
+        col.prop(s, "segments_min", text="Segments Min")
+        col.prop(s, "segments_max", text="Max")
+        if s.detail_mode == "AUTO":
+            layout.prop(s, "detail_angle")
+        else:
+            layout.prop_search(s, "detail_group", src, "vertex_groups")
+            if context.mode != "PAINT_WEIGHT":
+                layout.operator("wire_mesh.paint_detail", icon="BRUSH_DATA")
 
 
 class WIREMESH_PT_placement(_Sub, bpy.types.Panel):
@@ -185,6 +222,7 @@ classes = (
     WIREMESH_MT_delete_preset,
     WIREMESH_PT_main,
     WIREMESH_PT_pattern,
+    WIREMESH_PT_detail,
     WIREMESH_PT_placement,
     WIREMESH_PT_edge,
     WIREMESH_PT_advanced,

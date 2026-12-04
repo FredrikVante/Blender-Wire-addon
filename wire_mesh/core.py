@@ -30,18 +30,38 @@ class WireError(Exception):
     """A problem the user can fix (shown as an error report)."""
 
 
+WEIGHT_LAYER = "wire_weight"
+
+
 # ---------------------------------------------------------------------------
 # 1. Region
 # ---------------------------------------------------------------------------
 
 def extract_region(obj, depsgraph, region_mode="ALL", material_name="",
-                   side_mode="AUTO", merge_distance=1e-5, trim_distance=None):
-    """Return a cleaned bmesh in world space holding only the target region."""
+                   side_mode="AUTO", merge_distance=1e-5, trim_distance=None,
+                   weight_group=None):
+    """Return a cleaned bmesh in world space holding only the target region.
+
+    With `weight_group`, that vertex group's weights are copied into a float
+    layer named WEIGHT_LAYER, which follows the vertices through clean-up.
+    """
     eval_obj = obj.evaluated_get(depsgraph)
     me = eval_obj.to_mesh()
     bm = bmesh.new()
     bm.from_mesh(me)
     eval_obj.to_mesh_clear()
+    if weight_group is not None:
+        vg = obj.vertex_groups.get(weight_group)
+        if vg is None:
+            bm.free()
+            raise WireError(f"'{obj.name}' has no vertex group '{weight_group}'. "
+                            f"Click Paint Detail to create and paint it.")
+        layer = bm.verts.layers.float.new(WEIGHT_LAYER)
+        deform = bm.verts.layers.deform.active
+        if deform is not None:
+            gi = vg.index
+            for v in bm.verts:
+                v[layer] = v[deform].get(gi, 0.0)
     bm.transform(obj.matrix_world)
 
     if region_mode == "MATERIAL":
@@ -197,11 +217,12 @@ def _keep_largest_component(bm):
 class FlatSheet:
     """The region as triangles, with a real-size UV for every corner."""
 
-    def __init__(self, tris_uv, tris_pos, tris_nrm, boundary=()):
+    def __init__(self, tris_uv, tris_pos, tris_nrm, boundary=(), tris_w=None):
         self.tris_uv = tris_uv      # list of 3-tuples of Vector (u, v, 0)
         self.tris_pos = tris_pos    # list of 3-tuples of Vector (world)
         self.tris_nrm = tris_nrm    # list of 3-tuples of Vector (vertex normals)
         self.boundary = boundary    # list of ([(u, v), ...], cyclic)
+        self.tris_w = tris_w        # list of 3-tuples of painted weights, or None
         verts, polys = [], []
         for tri in tris_uv:
             base = len(verts)
@@ -236,6 +257,18 @@ class FlatSheet:
         nrm.normalize()
         return pos, nrm
 
+    def weight(self, u, v):
+        """Painted detail weight (0 to 1) at a flat point; 0 when not painted."""
+        if self.tris_w is None:
+            return 0.0
+        p = Vector((u, v, 0.0))
+        hit = self.bvh.find_nearest(p)
+        i = hit[2]
+        wa, wb, wc = self.tris_w[i]
+        w = barycentric_transform(p, *self.tris_uv[i], Vector((wa, 0.0, 0.0)),
+                                  Vector((wb, 0.0, 0.0)), Vector((wc, 0.0, 0.0))).x
+        return min(max(w, 0.0), 1.0)
+
 
 def flatten(bm, iterations=20, align_axis=Vector((1.0, 0.0, 0.0)), rotation=0.0):
     """Unwrap the region into one sheet, scaled so 1 UV unit = 1 world unit."""
@@ -266,6 +299,11 @@ def flatten(bm, iterations=20, align_axis=Vector((1.0, 0.0, 0.0)), rotation=0.0)
 
         uv_layer = me.uv_layers.active.data
         normals = [Vector(v.normal) for v in me.vertices]
+        attr = me.attributes.get(WEIGHT_LAYER)
+        weights = None
+        if attr is not None and attr.domain == "POINT":
+            weights = [0.0] * len(me.vertices)
+            attr.data.foreach_get("value", weights)
 
         # Open border of the region, as chains of vertex indices.
         edge_faces = {}
@@ -277,6 +315,7 @@ def flatten(bm, iterations=20, align_axis=Vector((1.0, 0.0, 0.0)), rotation=0.0)
             vert_uv.setdefault(loop.vertex_index, (luv.uv.x, luv.uv.y))
         border_loops = _chain_edges([k for k, n in edge_faces.items() if n == 1])
         tris_uv, tris_pos, tris_nrm = [], [], []
+        tris_w = [] if weights is not None else None
         area3, area2 = 0.0, 0.0
         for poly in me.polygons:
             li = list(poly.loop_indices)
@@ -286,6 +325,8 @@ def flatten(bm, iterations=20, align_axis=Vector((1.0, 0.0, 0.0)), rotation=0.0)
             tris_uv.append(tuple(uvs))
             tris_pos.append(tuple(ps))
             tris_nrm.append(tuple(normals[k] for k in vi))
+            if tris_w is not None:
+                tris_w.append(tuple(weights[k] for k in vi))
             area3 += (ps[1] - ps[0]).cross(ps[2] - ps[0]).length * 0.5
             area2 += abs((uvs[1] - uvs[0]).cross(uvs[2] - uvs[0]).z) * 0.5
     finally:
@@ -340,7 +381,7 @@ def flatten(bm, iterations=20, align_axis=Vector((1.0, 0.0, 0.0)), rotation=0.0)
             q = xf(Vector((*vert_uv[vi], 0.0)))
             pts.append((q.x, q.y))
         boundary.append((pts, cyclic))
-    return FlatSheet(tris_uv, tris_pos, tris_nrm, boundary)
+    return FlatSheet(tris_uv, tris_pos, tris_nrm, boundary, tris_w)
 
 
 def _chain_edges(edges):
@@ -391,7 +432,21 @@ PATTERNS = (
     ("DIAMOND", "Diamond (expanded metal)",
      "Diamond cells; width and height are the two diagonals"),
     ("SQUARE", "Square grid", "Rectangular cells; width and height are the cell sides"),
+    ("PLAIN_WEAVE", "Plain weave", "Round wires, each going over one and under one"),
+    ("TWILL_WEAVE", "Twill weave", "Over two, under two, shifted one wire per row (diagonal look)"),
+    ("LOCK_CRIMP", "Lock crimp", "Straight wires with sharp locking crimps at every crossing"),
+    ("INTER_CRIMP", "Inter-crimp", "Plain weave with an extra crimp between crossings"),
+    ("PLAIN_DUTCH", "Plain dutch", "Thick straight warp wires, thin weft wires packed tight around them"),
+    ("TWILL_DUTCH", "Twill dutch", "Dutch weave with a twill (over two, under two) weft"),
+    ("STRANDED", "Stranded", "Plain weave of flat bundles of parallel wires"),
 )
+
+WOVEN_PATTERNS = {"PLAIN_WEAVE", "TWILL_WEAVE", "LOCK_CRIMP", "INTER_CRIMP",
+                  "PLAIN_DUTCH", "TWILL_DUTCH", "STRANDED"}
+
+
+def is_woven(pattern):
+    return pattern in WOVEN_PATTERNS
 
 
 def pattern_vectors(pattern, width, height):
@@ -401,20 +456,51 @@ def pattern_vectors(pattern, width, height):
     return Vector((width / 2, height / 2)), Vector((width / 2, -height / 2))
 
 
-def _line_values(kmin, kmax, band, segments):
-    """Grid line positions along one lattice axis.
+def _angle(n0, n1):
+    return math.acos(min(1.0, max(-1.0, n0.dot(n1))))
 
-    Per period k: one line at each rib edge (k -/+ band/2) and segments-1
-    extra lines across the gap, so rib segments bend smoothly. The interval
-    after value index j is a rib band when j % (segments + 1) == 0.
+
+class Detail:
+    """How many segments a rib (or a wire between two crossings) gets.
+
+    FIXED: always `segments`.
+    AUTO: from how much the surface bends under the span: one more segment
+          per `angle` of bend, between `seg_min` and `seg_max`.
+    WEIGHT: from a painted vertex group: weight 0 gives `seg_min`, weight 1
+          gives `seg_max`.
     """
-    vals = []
-    step = (1.0 - band) / segments
-    for k in range(kmin, kmax + 1):
-        vals.append(k - band / 2)
-        for i in range(segments):
-            vals.append(k + band / 2 + step * i)
-    return vals
+
+    def __init__(self, sheet, mode="FIXED", segments=3, seg_min=1, seg_max=4,
+                 angle=math.radians(10.0)):
+        self.sheet = sheet
+        self.mode = mode
+        self.fixed = max(1, int(segments))
+        self.lo, self.hi = sorted((max(1, int(seg_min)), max(1, int(seg_max))))
+        self.angle = max(float(angle), 1e-3)
+        self._normals = {}
+
+    @property
+    def max_segments(self):
+        return self.fixed if self.mode == "FIXED" else self.hi
+
+    def _normal(self, p):
+        n = self._normals.get(p)
+        if n is None:
+            n = self.sheet.to_surface(*p)[1]
+            self._normals[p] = n
+        return n
+
+    def __call__(self, p0, p1):
+        """Segment count for the flat span from p0 to p1."""
+        if self.mode == "FIXED":
+            return self.fixed
+        pm = ((p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5)
+        if self.mode == "WEIGHT":
+            w = max(self.sheet.weight(*p) for p in (p0, pm, p1))
+            return int(round(self.lo + (self.hi - self.lo) * w))
+        n0, nm, n1 = (self._normal(p) for p in (p0, pm, p1))
+        bend = _angle(n0, nm) + _angle(nm, n1)
+        return min(self.hi, max(self.lo, math.ceil(bend / self.angle - 1e-9)))
 
 
 def inside_tolerance(sheet, rib_width):
@@ -427,8 +513,13 @@ def inside_tolerance(sheet, rib_width):
 
 
 def build_lattice(sheet, pattern, width, height, rib_width, segments,
-                  offset=(0.0, 0.0), max_quads=4_000_000):
+                  offset=(0.0, 0.0), max_quads=4_000_000, detail=None):
     """Return (flat_verts, quads) of the quad-only pattern covering the sheet.
+
+    The lattice is made of nodes (one quad where ribs meet) and ribs (a strip
+    one quad wide between two nodes). A rib only shares its two end edges with
+    the nodes, so every rib can have its own number of segments along its
+    length (from `detail`, or `segments`) without T-junctions.
 
     Cells touching the sheet are kept. Corners that fall outside are moved
     onto the sheet's border, so every rib ends flush with the edge instead of
@@ -443,6 +534,7 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
         raise WireError("Rib width is too large for the cell size")
     segments = max(1, int(segments))
     ou, ov = offset
+    hs, ht = ws / 2, wt / 2
 
     def to_st(u, v):
         u, v = u - ou, v - ov
@@ -458,7 +550,6 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
     tmin = math.floor(min(c[1] for c in corners)) - 1
     tmax = math.ceil(max(c[1] for c in corners)) + 1
 
-    period = segments + 1
     sheet_area = sum(abs((t[1] - t[0]).cross(t[2] - t[0]).z) * 0.5 for t in sheet.tris_uv)
     estimate = int(sheet_area / area * (2 * segments + 1))
     if estimate > max_quads:
@@ -467,64 +558,92 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
             f"(limit {max_quads:,}). Use larger cells or fewer segments, or "
             f"check the object's units.")
 
-    s_vals = _line_values(smin, smax, ws, segments)
-    t_vals = _line_values(tmin, tmax, wt, segments)
-    ns, nt = len(s_vals) - 1, len(t_vals) - 1
-    # Inside test tolerance. The BVH stores single-precision floats, so a
-    # point inside a triangle can report a tiny non-zero distance that grows
-    # with the sheet's size; a too-strict tolerance drops interior cells.
     tol = inside_tolerance(sheet, rib_width)
+    # Anything farther than this from a node centre belongs to no rib of it.
+    reach = max(a.length, b.length) + rib_width
 
+    st = {}           # vertex key -> lattice (s, t)
     inside_cache = {}
 
-    def is_in(i, j):
-        k = (i, j)
-        r = inside_cache.get(k)
+    def is_in(key):
+        r = inside_cache.get(key)
         if r is None:
-            r = sheet.inside(*uv_of(s_vals[i], t_vals[j]), tol)
-            inside_cache[k] = r
+            r = sheet.inside(*uv_of(*st[key]), tol)
+            inside_cache[key] = r
         return r
 
-    keep = set()
-    for i in range(ns):
-        in_s = (i % period) == 0
-        for j in range(nt):
-            in_t = (j % period) == 0
-            if not (in_s or in_t):
-                continue
-            if (is_in(i, j) or is_in(i + 1, j) or is_in(i + 1, j + 1)
-                    or is_in(i, j + 1)):
-                keep.add((i, j))
+    def node_key(k, m, ds, dt):
+        key = ("n", k, m, ds, dt)
+        if key not in st:
+            st[key] = (k + (hs if ds else -hs), m + (ht if dt else -ht))
+        return key
 
-    # Never let two ribs touch only at a corner: add the node cell between.
-    extra = set()
-    for (i, j) in keep:
-        in_s = (i % period) == 0
-        in_t = (j % period) == 0
-        if in_s and not in_t:
-            for jj in (j - 1, j + 1):
-                if 0 <= jj < nt and (jj % period) == 0:
-                    extra.add((i, jj))
-        elif in_t and not in_s:
-            for ii in (i - 1, i + 1):
-                if 0 <= ii < ns and (ii % period) == 0:
-                    extra.add((ii, j))
-    keep |= extra
-    if not keep:
+    def node_quad(k, m):
+        return (node_key(k, m, 0, 0), node_key(k, m, 1, 0),
+                node_key(k, m, 1, 1), node_key(k, m, 0, 1))
+
+    kept = []
+    kept_nodes = set()
+    near = set()
+    for k in range(smin, smax + 1):
+        for m in range(tmin, tmax + 1):
+            c0 = uv_of(k, m)
+            if not sheet.inside(*c0, reach):
+                continue
+            near.add((k, m))
+            for axis in (0, 1):
+                k1, m1 = (k + 1, m) if axis == 0 else (k, m + 1)
+                n = segments if detail is None else max(1, int(detail(c0, uv_of(k1, m1))))
+                rails = []
+                for side in (0, 1):
+                    rail = []
+                    for i in range(n + 1):
+                        if i == 0:
+                            key = (node_key(k, m, 1, side) if axis == 0
+                                   else node_key(k, m, side, 1))
+                        elif i == n:
+                            key = (node_key(k1, m1, 0, side) if axis == 0
+                                   else node_key(k1, m1, side, 0))
+                        else:
+                            key = ("r", axis, k, m, i, side)
+                            f = i / n
+                            if axis == 0:
+                                st[key] = (k + hs + (1.0 - ws) * f, m + (ht if side else -ht))
+                            else:
+                                st[key] = (k + (hs if side else -hs), m + ht + (1.0 - wt) * f)
+                        rail.append(key)
+                    rails.append(rail)
+                r0, r1 = rails
+                for i in range(n):
+                    q = (r0[i], r0[i + 1], r1[i + 1], r1[i])
+                    if any(is_in(x) for x in q):
+                        kept.append(q)
+                        # Never let two ribs touch only at a corner: keep the
+                        # node at the end of every kept rib piece.
+                        if i == 0:
+                            kept_nodes.add((k, m))
+                        if i == n - 1:
+                            kept_nodes.add((k1, m1))
+    for (k, m) in near:
+        q = node_quad(k, m)
+        if (k, m) in kept_nodes or any(is_in(x) for x in q):
+            kept.append(q)
+    for (k, m) in kept_nodes - near:
+        kept.append(node_quad(k, m))
+    if not kept:
         raise WireError("The pattern cells are larger than the surface")
 
-    # Final flat position of every grid point used: inside points stay,
+    # Final flat position of every lattice point used: inside points stay,
     # outside points snap to the nearest point of the border.
     pos = {}
 
-    def position(i, j):
-        k = (i, j)
-        p = pos.get(k)
+    def position(key):
+        p = pos.get(key)
         if p is None:
-            p = uv_of(s_vals[i], t_vals[j])
-            if not is_in(i, j):
+            p = uv_of(*st[key])
+            if not is_in(key):
                 p, _ = sheet.nearest(*p)
-            pos[k] = p
+            pos[key] = p
         return p
 
     def quad_area(ps):
@@ -534,10 +653,9 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
     index = {}
     verts = []
     quads = []
-    for (i, j) in sorted(keep):
-        ids = ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))
-        ps = [position(*k) for k in ids]
-        full = quad_area([uv_of(s_vals[k[0]], t_vals[k[1]]) for k in ids])
+    for ids in kept:
+        ps = [position(k) for k in ids]
+        full = quad_area([uv_of(*st[k]) for k in ids])
         if full <= 0.0 or quad_area(ps) < 0.15 * full:
             continue  # cell almost entirely outside: drop the sliver
         if any(math.dist(ps[k], ps[(k + 1) % 4]) < tol for k in range(4)):
@@ -852,8 +970,9 @@ class _Scaled:
 
     MM_FIELDS = ("cell_width", "cell_height", "rib_width", "rib_depth",
                  "surface_gap", "frame_radius", "merge_distance", "band_width",
-                 "band_thickness", "trim_distance", "offset_x", "offset_y")
-    SCALED_FIELDS = ("cell_width", "cell_height", "rib_width")
+                 "band_thickness", "trim_distance", "offset_x", "offset_y",
+                 "weft_diameter")
+    SCALED_FIELDS = ("cell_width", "cell_height", "rib_width", "weft_diameter")
 
     def __init__(self, settings, upm):
         self._s = settings
@@ -901,20 +1020,37 @@ def generate(obj, settings):
     s = _Scaled(settings, upm)
     depsgraph = bpy.context.evaluated_depsgraph_get()
     trim = s.trim_distance if s.trim_top else None
+    detail_mode = getattr(s, "detail_mode", "FIXED")
+    weight_group = None
+    if detail_mode == "WEIGHT":
+        weight_group = s.detail_group.strip()
+        if not weight_group:
+            raise WireError("Pick the vertex group that holds the painted detail")
     bm = extract_region(obj, depsgraph, s.region_mode, s.material_name,
-                        s.side_mode, s.merge_distance, trim)
+                        s.side_mode, s.merge_distance, trim, weight_group)
     res = Result()
     try:
         sheet = flatten(bm, s.unwrap_iterations, rotation=s.pattern_rotation)
-        flat_verts, quads = build_lattice(
-            sheet, s.pattern, s.cell_width, s.cell_height, s.rib_width,
-            s.segments, offset=(s.offset_x, s.offset_y))
-        if s.mode == "RELIEF":
-            offset = s.surface_gap
+        detail = Detail(sheet, detail_mode, s.segments,
+                        getattr(s, "segments_min", 1), getattr(s, "segments_max", 4),
+                        getattr(s, "detail_angle", math.radians(10.0)))
+        if is_woven(s.pattern):
+            from . import weave  # imported here: weave imports from core
+            res.wire_mesh = weave.build_weave(
+                sheet, s.pattern, s.cell_width, s.cell_height, s.rib_width,
+                s.weft_diameter, s.strand_count, s.wire_sides, detail,
+                relief=(s.mode == "RELIEF"), gap=s.surface_gap,
+                offset=(s.offset_x, s.offset_y), name=f"{obj.name} Wire")
         else:
-            offset = -s.rib_depth / 2 + s.surface_gap
-        res.wire_mesh = wrap_and_solidify(sheet, flat_verts, quads, s.rib_depth,
-                                          offset, name=f"{obj.name} Wire")
+            flat_verts, quads = build_lattice(
+                sheet, s.pattern, s.cell_width, s.cell_height, s.rib_width,
+                detail.max_segments, offset=(s.offset_x, s.offset_y), detail=detail)
+            if s.mode == "RELIEF":
+                offset = s.surface_gap
+            else:
+                offset = -s.rib_depth / 2 + s.surface_gap
+            res.wire_mesh = wrap_and_solidify(sheet, flat_verts, quads, s.rib_depth,
+                                              offset, name=f"{obj.name} Wire")
         if s.edge_style == "TUBE":
             res.edge_mesh = build_frame(bm, s.frame_radius, s.frame_sides,
                                         name=f"{obj.name} Edge")

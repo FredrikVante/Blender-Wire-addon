@@ -131,9 +131,16 @@ def run_case(name, ob, render_dir=None, rebuild=None, **settings):
     ob.select_set(True)
     bpy.context.view_layer.objects.active = ob
     defaults = bpy.context.scene.wire_mesh
+    preset = settings.pop("preset", None)
+    if preset:
+        from wire_mesh import presets
+        presets.apply(defaults, presets.BUILTIN[preset])
     for k, v in settings.items():
         setattr(defaults, k, v)
-    res = bpy.ops.wire_mesh.generate()
+    try:
+        res = bpy.ops.wire_mesh.generate()
+    except RuntimeError as exc:
+        res = str(exc)
     if res != {"FINISHED"}:
         print(f"FAIL {name}: generate returned {res}")
         return False
@@ -206,6 +213,24 @@ def main():
                             pattern="SQUARE", cell_width=5.0, cell_height=5.0,
                             pattern_rotation=math.radians(45), edge_style="NONE",
                             rebuild={"edge_style": "BAND"}))
+    reset()
+    results.append(run_case("tub_fixed_detail", make_tub(), render_dir, detail_mode="FIXED",
+                            segments=2, rebuild={"segments": 5}))
+    reset()
+    tub = make_tub()
+    vg = tub.vertex_groups.new(name="Wire Detail")
+    vg.add([v.index for v in tub.data.vertices if v.co.x > 0.0], 1.0, "REPLACE")
+    results.append(run_case("tub_weight_paint", tub, render_dir, detail_mode="WEIGHT",
+                            segments_min=1, segments_max=4))
+    from wire_mesh import presets
+    for preset in [k for k, v in presets.BUILTIN.items() if v["pattern"] not in ("DIAMOND", "SQUARE")]:
+        reset()
+        name = "tub_" + preset.lower().replace(" ", "_").replace("-", "_")
+        results.append(run_case(name, make_tub(), render_dir, preset=preset))
+    reset()
+    results.append(run_case("tub_weave_relief_weight", make_tub(), render_dir,
+                            preset="Plain weave 5 mm", mode="RELIEF", edge_style="BAND",
+                            rebuild={"pattern": "TWILL_WEAVE", "detail_mode": "FIXED"}))
     reset()
     tub = make_tub()
     tub.scale = (1000.0, 1000.0, 1000.0)

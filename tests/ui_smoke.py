@@ -37,5 +37,23 @@ def draw_all(label):
 draw_all("source selected")
 rt.run_case("smoke", ob)
 draw_all("wire selected")
+wire = bpy.context.active_object
+for mode in ("FIXED", "AUTO", "WEIGHT"):
+    wire.wire_mesh.detail_mode = mode
+    for pattern in ("DIAMOND", "STRANDED"):
+        wire.wire_mesh.pattern = pattern
+        draw_all(f"{mode} {pattern}")
+wire.wire_mesh.pattern = "DIAMOND"
+
+# Paint Detail flow: weight paint the source, then rebuild from there.
+assert bpy.ops.wire_mesh.paint_detail() == {"FINISHED"}
+assert bpy.context.active_object is ob and ob.mode == "WEIGHT_PAINT"
+assert "Wire Detail" in ob.vertex_groups and wire.wire_mesh.detail_mode == "WEIGHT"
+draw_all("painting detail")
+ob.vertex_groups["Wire Detail"].add([v.index for v in ob.data.vertices if v.co.z < 0], 1.0, "REPLACE")
+before = len(wire.data.polygons)
+assert bpy.ops.wire_mesh.finish_paint() == {"FINISHED"}
+assert bpy.context.active_object is wire and ob.mode == "OBJECT"
+print(f"paint flow ok: {before:,} -> {len(wire.data.polygons):,} faces after painting")
 bpy.context.scene.unit_settings.scale_length = 1.0
 sys.exit(1 if bad else 0)

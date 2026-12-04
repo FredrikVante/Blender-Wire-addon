@@ -7,13 +7,17 @@
 if "core" in locals():
     import importlib
 
-    core = importlib.reload(core)  # noqa: F821
-    props = importlib.reload(props)  # noqa: F821
-    presets = importlib.reload(presets)  # noqa: F821
-    operators = importlib.reload(operators)  # noqa: F821
-    ui = importlib.reload(ui)  # noqa: F821
+    from . import core, weave, props, presets, operators, ui
+
+    # Order matters: each module is reloaded after the ones it imports from.
+    core = importlib.reload(core)
+    weave = importlib.reload(weave)
+    props = importlib.reload(props)
+    presets = importlib.reload(presets)
+    operators = importlib.reload(operators)
+    ui = importlib.reload(ui)
 else:
-    from . import core, props, presets, operators, ui
+    from . import core, weave, props, presets, operators, ui
 
 import bpy
 

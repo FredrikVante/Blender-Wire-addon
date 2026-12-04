@@ -13,6 +13,8 @@ PRESET_FIELDS = (
     "pattern", "cell_width", "cell_height", "rib_width", "rib_depth", "pattern_scale",
     "segments", "pattern_rotation", "mode", "trim_top", "trim_distance", "edge_style",
     "frame_radius", "frame_sides", "band_width", "band_thickness",
+    "weft_diameter", "strand_count", "wire_sides", "detail_mode", "segments_min",
+    "segments_max", "detail_angle",
 )
 
 BUILTIN = {
@@ -27,6 +29,27 @@ BUILTIN = {
     "Square grid 45 deg 5 mm": dict(pattern="SQUARE", cell_width=5.0, cell_height=5.0,
                                     rib_width=0.6, rib_depth=0.6, segments=3,
                                     pattern_rotation=math.radians(45.0)),
+    "Plain weave 5 mm": dict(pattern="PLAIN_WEAVE", cell_width=5.0, cell_height=5.0,
+                             rib_width=1.0, weft_diameter=0.0, wire_sides=8,
+                             pattern_rotation=0.0),
+    "Twill weave 4 mm": dict(pattern="TWILL_WEAVE", cell_width=4.0, cell_height=4.0,
+                             rib_width=1.0, weft_diameter=0.0, wire_sides=8,
+                             pattern_rotation=0.0),
+    "Lock crimp 8 mm": dict(pattern="LOCK_CRIMP", cell_width=8.0, cell_height=8.0,
+                            rib_width=1.2, weft_diameter=0.0, wire_sides=8,
+                            pattern_rotation=0.0),
+    "Inter-crimp 10 mm": dict(pattern="INTER_CRIMP", cell_width=10.0, cell_height=10.0,
+                              rib_width=1.2, weft_diameter=0.0, wire_sides=8,
+                              pattern_rotation=0.0),
+    "Plain dutch": dict(pattern="PLAIN_DUTCH", cell_width=4.0, cell_height=1.2,
+                        rib_width=1.6, weft_diameter=1.0, wire_sides=6,
+                        pattern_rotation=0.0),
+    "Twill dutch": dict(pattern="TWILL_DUTCH", cell_width=4.0, cell_height=1.2,
+                        rib_width=1.6, weft_diameter=1.0, wire_sides=6,
+                        pattern_rotation=0.0),
+    "Stranded 4 wires 6 mm": dict(pattern="STRANDED", cell_width=6.0, cell_height=6.0,
+                             rib_width=1.0, weft_diameter=0.0, strand_count=4,
+                             wire_sides=6, pattern_rotation=0.0),
 }
 
 
