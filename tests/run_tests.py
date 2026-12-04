@@ -154,6 +154,29 @@ def run_case(name, ob, render_dir=None, rebuild=None, **settings):
     return ok
 
 
+def check_coverage(name, ob, rib_width_mm=0.6):
+    """Every point well inside the flattened sheet must count as inside, or
+    the pattern gets holes. Uses triangle centroids, which are inside."""
+    from wire_mesh import core
+    upm, _ = core.units_per_mm(ob)
+    dg = bpy.context.evaluated_depsgraph_get()
+    bm = core.extract_region(ob, dg, "ALL", "", "AUTO", 0.01 * upm, 5.0 * upm)
+    try:
+        sheet = core.flatten(bm, 10)
+    finally:
+        bm.free()
+    tol = core.inside_tolerance(sheet, rib_width_mm * upm)
+    missed = 0
+    for a, b, c in sheet.tris_uv:
+        m = (a + b + c) / 3.0
+        if not sheet.inside(m.x, m.y, tol):
+            missed += 1
+    good = missed == 0
+    print(f"{'ok' if good else 'FAIL':4} {name}: coverage, {missed} of {len(sheet.tris_uv)} "
+          f"inside points missed")
+    return good
+
+
 def check_wire(name, wire):
     ok = True
     objs = [wire] + ([wire.wire_mesh.edge_object] if wire.wire_mesh.edge_object else [])
@@ -187,6 +210,7 @@ def main():
     tub = make_tub()
     tub.scale = (1000.0, 1000.0, 1000.0)
     bpy.ops.object.transform_apply(scale=True)
+    results.append(check_coverage("tub_mm_units", tub))
     results.append(run_case("tub_mm_units", tub, render_dir))
     for path in files:
         reset()
@@ -197,6 +221,8 @@ def main():
         mesh_mats = [m for m in mats if "mesh" in m.lower()]
         if len(mats) > 1 and mesh_mats:
             kw = {"region_mode": "MATERIAL", "material_name": mesh_mats[0]}
+        if not kw:
+            results.append(check_coverage(name, ob))
         results.append(run_case(name, ob, render_dir, edge_style="BAND", **kw))
     print(f"{sum(results)}/{len(results)} cases passed")
     if not all(results):

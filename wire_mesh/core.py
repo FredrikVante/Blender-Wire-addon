@@ -417,6 +417,15 @@ def _line_values(kmin, kmax, band, segments):
     return vals
 
 
+def inside_tolerance(sheet, rib_width):
+    """Tolerance for FlatSheet.inside. The BVH stores single-precision floats,
+    so a point inside a triangle can report a tiny non-zero distance that grows
+    with the sheet's size; a too-strict tolerance dropped interior cells and
+    left holes in the pattern."""
+    u0, v0, u1, v1 = sheet.bounds
+    return max(1e-3 * rib_width, 1e-6 * max(u1 - u0, v1 - v0))
+
+
 def build_lattice(sheet, pattern, width, height, rib_width, segments,
                   offset=(0.0, 0.0), max_quads=4_000_000):
     """Return (flat_verts, quads) of the quad-only pattern covering the sheet.
@@ -461,7 +470,10 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
     s_vals = _line_values(smin, smax, ws, segments)
     t_vals = _line_values(tmin, tmax, wt, segments)
     ns, nt = len(s_vals) - 1, len(t_vals) - 1
-    tol = 1e-6 * min(width, height)
+    # Inside test tolerance. The BVH stores single-precision floats, so a
+    # point inside a triangle can report a tiny non-zero distance that grows
+    # with the sheet's size; a too-strict tolerance drops interior cells.
+    tol = inside_tolerance(sheet, rib_width)
 
     inside_cache = {}
 
@@ -603,7 +615,7 @@ def build_band(sheet, width, step):
         votes = 0
         probe = width * 0.25
         for p, nn in zip(pts, normals):
-            inside = sheet.inside(p[0] + nn[0] * probe, p[1] + nn[1] * probe, 1e-9)
+            inside = sheet.inside(p[0] + nn[0] * probe, p[1] + nn[1] * probe, probe * 1e-3)
             votes += 1 if inside else -1
         sign = 1.0 if votes >= 0 else -1.0
         base = len(verts)

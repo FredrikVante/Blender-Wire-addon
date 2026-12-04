@@ -2,7 +2,7 @@
 
 A Blender extension (Blender 5.0+, macOS and Windows) that wraps expanded metal and wire mesh patterns onto any surface. It produces a clean, closed solid made only of quads.
 
-Status: **prototype (0.2.0)**.
+Status: **prototype (0.2.1)**.
 
 ![Diamond mesh on the built-in test tub](docs/test_tub.jpg)
 
