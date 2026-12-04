@@ -2,7 +2,31 @@
 import bpy
 
 from . import core, presets, previews
-from .props import needs_rebuild, wire_for_context
+from .props import needs_rebuild, wire_for_context, wires_on
+
+
+_ICONS = None
+
+
+def _icon(*names):
+    """First of `names` that this Blender version has. Icon names change
+    between versions, and an unknown name stops the whole panel drawing."""
+    global _ICONS
+    if _ICONS is None:
+        _ICONS = {i.identifier for i in
+                  bpy.types.UILayout.bl_rna.functions["label"].parameters["icon"].enum_items}
+    for name in names:
+        if name in _ICONS:
+            return name
+    return "NONE"
+
+
+def _ok_icon():
+    return _icon("STRIP_COLOR_04", "SEQUENCE_COLOR_04", "CHECKMARK")
+
+
+def _stale_icon():
+    return _icon("STRIP_COLOR_01", "SEQUENCE_COLOR_01", "ERROR")
 
 
 def _context_info(context):
@@ -48,7 +72,7 @@ class WIREMESH_PT_main(bpy.types.Panel):
                 col.label(text="Click the mesh itself, for example in the Outliner")
             return
 
-        box = layout.box()
+        box = layout.box().column(align=True)
         if wire is not None:
             box.label(text=f"Wire mesh on: {src.name}", icon="MOD_LATTICE")
         else:
@@ -63,29 +87,13 @@ class WIREMESH_PT_main(bpy.types.Panel):
             col.label(text="Object is in mm but the scene is not", icon="ERROR")
             col.operator("wire_mesh.set_scene_mm", icon="DRIVER_DISTANCE")
 
-        # Status: green when the mesh matches the settings, red when a
-        # setting changed since the last build and Rebuild is needed.
+        # Main action first, so nothing below can push it out of view.
         stale = wire is not None and needs_rebuild(s)
-        try:
-            status, edited = previews.preset_status(s)
-        except Exception as exc:  # never let the status hide the buttons
-            status, edited = f"Preset status unavailable ({exc})", False
-        sbox = layout.box().column(align=True)
-        if stale:
-            sbox.alert = True
-            sbox.label(text=status, icon="SEQUENCE_COLOR_01")
-            sbox.label(text="Settings changed: click Rebuild")
-        elif wire is not None or (s.preset_name and not edited):
-            sbox.label(text=status, icon="SEQUENCE_COLOR_04")
-        else:
-            sbox.label(text=status, icon="PRESET")
-        if wire is not None and s.built_info and not stale:
-            sbox.label(text="Built: " + s.built_info)
-
-        # Main action, near the top so it is always in view.
-        col = layout.column()
+        painting = wire is not None and context.active_object is src
+        existing = wires_on(src) if wire is None else []
+        col = layout.column(align=True)
         col.scale_y = 1.5
-        if wire is not None and context.active_object is src:
+        if painting:
             col.operator("wire_mesh.finish_paint", icon="FILE_REFRESH")
             info = layout.box().column(align=True)
             info.label(text="Painting detail on the source", icon="BRUSH_DATA")
@@ -93,23 +101,55 @@ class WIREMESH_PT_main(bpy.types.Panel):
         elif wire is not None:
             col.alert = stale
             col.operator("wire_mesh.rebuild", icon="FILE_REFRESH")
+        elif existing:
+            col.operator("wire_mesh.select_wire", text="Select Its Wire Mesh",
+                         icon="RESTRICT_SELECT_OFF").name = existing[0].name
+            row = layout.row()
+            row.operator("wire_mesh.generate", text="Add Another Wire Mesh", icon="ADD")
         else:
-            col.operator("wire_mesh.generate", text="Add Wire Mesh to Selected",
-                         icon="MOD_LATTICE")
+            col.operator("wire_mesh.generate", text="Add Wire Mesh", icon="MOD_LATTICE")
 
-        # Presets: category, add/remove, and the thumbnail gallery.
-        wm = context.window_manager
-        layout.separator()
-        row = layout.row(align=True)
-        row.label(text="Presets", icon="PRESET")
-        row = layout.row(align=True)
-        row.prop(wm, "wire_mesh_category", text="")
-        row.operator("wire_mesh.save_preset", text="", icon="ADD")
-        row.menu("WIREMESH_MT_delete_preset", text="", icon="REMOVE")
-        layout.template_icon_view(wm, "wire_mesh_gallery", show_labels=True,
-                                  scale=8.0, scale_popup=6.0)
+        try:
+            _draw_status(layout, s, wire, stale)
+            _draw_presets(context, layout)
+        except Exception as exc:  # never let a display problem break the panel
+            layout.label(text=f"Display error: {exc}", icon="ERROR")
         if wire is None:
             layout.label(text="Settings below apply to new wire meshes", icon="INFO")
+
+
+def _draw_status(layout, s, wire, stale):
+    """Green when the mesh matches its settings, red when a setting changed
+    since the last build and Rebuild is needed."""
+    status, edited = previews.preset_status(s)
+    box = layout.box().column(align=True)
+    if stale:
+        box.alert = True
+        box.label(text=f"Preset: {status}", icon=_stale_icon())
+        box.label(text="Settings changed: click Rebuild")
+    elif wire is not None:
+        box.label(text=f"Preset: {status}", icon=_ok_icon())
+        if s.built_info:
+            box.label(text=f"Built: {s.built_info}")
+    elif s.preset_name and not edited:
+        box.label(text=f"Preset: {status}", icon=_ok_icon())
+    else:
+        box.label(text=f"Preset: {status}", icon="PRESET")
+
+
+def _draw_presets(context, layout):
+    wm = context.window_manager
+    box = layout.box()
+    box.label(text="Presets", icon="PRESET")
+    if len(presets.categories()) <= 4:
+        box.row(align=True).prop(wm, "wire_mesh_category", expand=True)
+    else:
+        box.prop(wm, "wire_mesh_category", text="")
+    box.template_icon_view(wm, "wire_mesh_gallery", show_labels=True,
+                           scale=8.0, scale_popup=6.0)
+    row = box.row(align=True)
+    row.operator("wire_mesh.save_preset", text="Save", icon="ADD")
+    row.menu("WIREMESH_MT_delete_preset", text="Delete", icon="REMOVE")
 
 
 class _Sub:

@@ -67,8 +67,11 @@ def _gallery_items(self, context):
     stay the same whichever category is shown."""
     global _items
     cat = current_category(context)
-    items = [("NONE", "Custom", "Settings that don't match a preset in this category",
-              "PRESET", 0)]
+    pattern = target_settings(context).pattern
+    base = presets.PATTERN_THUMB.get(pattern)
+    none_icon = icon_id(base, presets.BUILTIN[base]) if base else 0
+    items = [("NONE", "Custom", "Your own settings, not one of the presets below",
+              none_icon or "PRESET", 0)]
     for i, (name, values) in enumerate(presets.all_presets().items(), start=1):
         if presets.category_of(values) == cat:
             items.append((str(i), name, f"Apply the '{name}' preset",
@@ -82,8 +85,9 @@ def _gallery_get(self):
     s = target_settings(context)
     all_p = presets.all_presets()
     name = s.preset_name
-    if (name in all_p and presets.matches(s, all_p[name])
-            and presets.category_of(all_p[name]) == current_category(context)):
+    # Show the preset the settings came from, even after edits: the status
+    # line says "(edited)".
+    if name in all_p and presets.category_of(all_p[name]) == current_category(context):
         return list(all_p).index(name) + 1
     return 0
 

@@ -17,7 +17,7 @@ from wire_mesh import ui  # noqa: E402
 
 icons = {i.identifier for i in bpy.types.UILayout.bl_rna.functions["operator"].parameters["icon"].enum_items}
 src = open(os.path.join(ROOT, "wire_mesh", "ui.py")).read()
-bad = [i for i in re.findall(r'icon="([A-Z_]+)"', src) if i not in icons]
+bad = [i for i in re.findall(r'icon="([A-Z0-9_]+)"', src) if i not in icons]
 print("unknown icons:", bad)
 
 rt.reset()
@@ -25,9 +25,30 @@ ob = rt.make_tub()
 bpy.context.view_layer.objects.active = ob
 
 
+class StrictLayout:
+    """Stands in for UILayout: every call returns another layout, and an
+    unknown icon name raises, as it does in Blender (which then stops
+    drawing the rest of the panel)."""
+
+    def __getattr__(self, name):
+        def call(*args, **kwargs):
+            icon = kwargs.get("icon")
+            if str(kwargs.get("text", "")).startswith("Display error"):
+                raise RuntimeError(kwargs["text"])
+            if icon is not None and icon not in icons:
+                raise TypeError(f"{name}(): icon '{icon}' not found")
+            if name == "prop" and args:
+                getattr(args[0], args[1])  # property must exist
+            return StrictLayout()
+        return call
+
+    def __setattr__(self, name, value):
+        pass
+
+
 def draw_all(label):
     for cls in ui.classes:
-        fake = SimpleNamespace(layout=MagicMock())
+        fake = SimpleNamespace(layout=StrictLayout())
         if hasattr(cls, "setup"):
             fake.setup = lambda f=fake: f.layout
         cls.draw(fake, bpy.context)
@@ -38,6 +59,12 @@ draw_all("source selected")
 rt.run_case("smoke", ob)
 draw_all("wire selected")
 wire = bpy.context.active_object
+# Source of an existing wire: offers to select it instead of a duplicate.
+ob.hide_set(False)
+bpy.context.view_layer.objects.active = ob
+draw_all("source with a wire")
+assert bpy.ops.wire_mesh.select_wire(name=wire.name) == {"FINISHED"}
+assert bpy.context.active_object is wire
 for mode in ("FIXED", "AUTO", "WEIGHT"):
     wire.wire_mesh.detail_mode = mode
     for pattern in ("DIAMOND", "STRANDED"):
@@ -78,7 +105,7 @@ assert bpy.ops.wire_mesh.rebuild() == {"FINISHED"}
 assert not needs_rebuild(s)
 print("status:", previews.preset_status(s), "|", s.built_info)
 s.cell_width += 1.0
-assert wm.wire_mesh_gallery == "NONE" and previews.preset_status(s)[1] and needs_rebuild(s)
+assert wm.wire_mesh_gallery == items[2][0] and previews.preset_status(s)[1] and needs_rebuild(s)
 print("status after edit:", previews.preset_status(s))
 draw_all("preset edited")
 

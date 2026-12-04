@@ -247,6 +247,30 @@ class WIREMESH_OT_set_scene_mm(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class WIREMESH_OT_select_wire(bpy.types.Operator):
+    """Select the wire mesh already built on this object"""
+
+    bl_idname = "wire_mesh.select_wire"
+    bl_label = "Select Wire Mesh"
+    bl_options = {"REGISTER", "UNDO"}
+
+    name: StringProperty()
+
+    def execute(self, context):
+        wire = bpy.data.objects.get(self.name)
+        if wire is None or wire.name not in context.view_layer.objects:
+            self.report({"ERROR"}, f"'{self.name}' is not in this view layer")
+            return {"CANCELLED"}
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        wire.hide_set(False)
+        for o in context.view_layer.objects:
+            o.select_set(False)
+        wire.select_set(True)
+        context.view_layer.objects.active = wire
+        return {"FINISHED"}
+
+
 class WIREMESH_OT_paint_detail(bpy.types.Operator):
     """Paint where the wire mesh needs more segments. Opens Weight Paint on the source object"""
 
@@ -330,4 +354,5 @@ classes = (
     WIREMESH_OT_set_scene_mm,
     WIREMESH_OT_paint_detail,
     WIREMESH_OT_finish_paint,
+    WIREMESH_OT_select_wire,
 )
