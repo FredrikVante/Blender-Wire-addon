@@ -249,6 +249,7 @@ class WIREMESH_PT_edge(_Sub, bpy.types.Panel):
         layout.prop(s, "trim_top")
         sub = layout.column()
         sub.active = s.trim_top
+        sub.prop(s, "trim_axis")
         sub.prop(s, "trim_distance", text="Trim Below Top (mm)")
         layout.prop(s, "edge_style")
         if s.edge_style == "TUBE":

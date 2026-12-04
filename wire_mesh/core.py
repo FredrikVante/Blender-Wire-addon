@@ -51,7 +51,7 @@ WEIGHT_LAYER = "wire_weight"
 
 def extract_region(obj, depsgraph, region_mode="ALL", material_name="",
                    side_mode="AUTO", merge_distance=1e-5, trim_distance=None,
-                   weight_group=None, notes=None):
+                   weight_group=None, notes=None, trim_axis="AUTO"):
     """Return a cleaned bmesh in world space holding only the target region.
 
     With `weight_group`, that vertex group's weights are copied into a float
@@ -104,7 +104,7 @@ def extract_region(obj, depsgraph, region_mode="ALL", material_name="",
         _keep_outer_side(bm)
     dropped = _keep_largest_component(bm)
     if trim_distance is not None and bm.verts:
-        _trim_top(bm, trim_distance)
+        _trim_top(bm, trim_distance, trim_up_axis(bm, obj, trim_axis))
         dropped_after_trim = _keep_largest_component(bm)
     else:
         dropped_after_trim = 0.0
@@ -186,21 +186,65 @@ def _keep_outer_side(bm):
     _delete_loose(bm)
 
 
-def _trim_top(bm, distance):
-    """Cut the region with a horizontal plane `distance` below its top.
+def _trim_top(bm, distance, up):
+    """Cut the region with a plane `distance` below its top, square to `up`.
 
     This gives the pattern a perfectly straight top edge, instead of
     following the uneven border of the CAD triangles near a rim.
     """
-    top = max(v.co.z for v in bm.verts)
-    bottom = min(v.co.z for v in bm.verts)
+    heights = [v.co.dot(up) for v in bm.verts]
+    top, bottom = max(heights), min(heights)
     if distance <= 0.0 or top - distance <= bottom:
         return
     bmesh.ops.bisect_plane(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:],
-                           plane_co=Vector((0.0, 0.0, top - distance)),
-                           plane_no=Vector((0.0, 0.0, 1.0)),
+                           plane_co=up * (top - distance), plane_no=up,
                            clear_outer=True)
     _delete_loose(bm)
+
+
+def trim_up_axis(bm, obj, mode="AUTO"):
+    """Which way is "up" for the straight top edge, as a world-space unit vector.
+
+    AUTO fits a plane through the region's longest open edge (the rim of a
+    basket) and points away from the rest of the surface, so it works however
+    the object is rotated. OBJECT uses the object's own Z axis, WORLD the
+    world Z axis.
+    """
+    world_z = Vector((0.0, 0.0, 1.0))
+    if mode == "WORLD":
+        return world_z
+    if mode == "OBJECT":
+        v = obj.matrix_world.to_3x3() @ world_z
+        return v.normalized() if v.length > 1e-12 else world_z
+    import numpy as np
+
+    loops = boundary_loops(bm)
+    if not loops:
+        return world_z
+
+    def loop_length(lp):
+        pts, cyclic = lp
+        n = len(pts)
+        return sum((pts[(i + 1) % n] - pts[i]).length for i in range(n if cyclic else n - 1))
+
+    pts = max(loops, key=loop_length)[0]
+    if len(pts) < 3:
+        return world_z
+    arr = np.array([tuple(p) for p in pts])
+    centre = arr.mean(axis=0)
+    _, vecs = np.linalg.eigh(np.cov((arr - centre).T))
+    normal = Vector(vecs[:, 0])  # smallest spread: the rim plane's normal
+    if normal.length < 1e-12:
+        return world_z
+    normal.normalize()
+    area_sum, mass = 0.0, Vector((0.0, 0.0, 0.0))
+    for f in bm.faces:
+        a = f.calc_area()
+        mass += f.calc_center_median() * a
+        area_sum += a
+    if area_sum > 0.0 and (Vector(centre) - mass / area_sum).dot(normal) < 0.0:
+        normal = -normal
+    return normal
 
 
 def _keep_largest_component(bm):
@@ -1114,7 +1158,8 @@ def generate(obj, settings):
             raise WireError("Pick the vertex group that holds the painted detail")
     res = Result()
     bm = extract_region(obj, depsgraph, s.region_mode, s.material_name,
-                        s.side_mode, s.merge_distance, trim, weight_group, res.notes)
+                        s.side_mode, s.merge_distance, trim, weight_group, res.notes,
+                        getattr(s, "trim_axis", "AUTO"))
     max_faces = int(getattr(s, "face_limit", DEFAULT_FACE_LIMIT / 1e6) * 1e6)
     try:
         sheet = flatten(bm, s.unwrap_iterations, rotation=s.pattern_rotation)

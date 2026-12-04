@@ -2,7 +2,7 @@
 
 A Blender extension (Blender 5.0+, macOS and Windows) that wraps expanded metal, grids and woven wire cloth onto any surface. It produces a clean, closed solid made only of quads.
 
-Status: **prototype (0.4.0)**.
+Status: **prototype (0.4.4)**.
 
 ![Diamond mesh on the built-in test tub](docs/test_tub.jpg)
 
@@ -28,7 +28,7 @@ Status: **prototype (0.4.0)**.
 | Pattern | Diamond, square grid, or a woven pattern (plain, twill, lock crimp, inter-crimp, plain dutch, twill dutch, stranded). Sheet patterns: cell width and height, rib width and depth. Woven: warp and weft spacing and diameter, wires per strand, wire sides. All: **Scale %**, rotation, **Offset X/Y** |
 | Detail | **Fixed** (same segments everywhere), **Auto** (one more segment per set angle the surface bends under a rib, between min and max), or **Weight Paint** (paint a vertex group on the source: weight 0 = min segments, 1 = max). **Paint Detail** opens Weight Paint on the source with the group ready; **Rebuild Wire Mesh** goes back and rebuilds |
 | Placement | Cut Through or Relief, surface offset, region (whole object, material, selected faces), outer side only, hide source |
-| Edge | **Straight top edge** (cuts with a horizontal plane a set distance below the top), edge finish: none (ribs end flush), round tube, or flat band |
+| Edge | **Straight top edge** (cuts a set distance below the rim, square to the rim however the object is rotated; or to the object or world Z), edge finish: none (ribs end flush), round tube, or flat band |
 | Advanced | Object units (Auto, Scene, 1 unit = 1 mm), flatten iterations, weld distance, face limit |
 
 All sizes are in millimetres. **Auto** units detect CAD and STEP imports with 1 unit = 1 mm.

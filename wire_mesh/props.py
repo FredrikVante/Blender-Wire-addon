@@ -92,6 +92,14 @@ class WireMeshSettings(bpy.types.PropertyGroup):
     trim_top: BoolProperty(name="Straight Top Edge", default=True,
                            description="Cut the pattern with a horizontal plane below the top, "
                                        "so the top edge is perfectly straight")
+    trim_axis: EnumProperty(
+        name="Top Direction",
+        items=(("AUTO", "Auto (from Rim)",
+                "Square to the object's open rim, however the object is rotated"),
+               ("OBJECT", "Object Z", "The object's own Z axis"),
+               ("WORLD", "World Z", "Straight up in the scene")),
+        default="AUTO",
+        description="Which way is up for the straight top edge")
     trim_distance: _mm("Trim Below Top", 5.0, 0.0, 50.0, "How far below the highest point to cut")
     edge_style: EnumProperty(
         name="Edge",
@@ -137,7 +145,7 @@ SETTING_FIELDS = (
     "weft_diameter", "strand_count", "wire_sides", "detail_mode", "segments_min",
     "segments_max", "detail_angle", "detail_group",
     "segments", "pattern_rotation", "offset_x", "offset_y", "mode", "surface_gap",
-    "region_mode", "material_name", "side_mode", "trim_top", "trim_distance",
+    "region_mode", "material_name", "side_mode", "trim_top", "trim_axis", "trim_distance",
     "edge_style", "frame_radius", "frame_sides", "band_width", "band_thickness",
     "units", "unwrap_iterations", "merge_distance", "hide_source", "preset_name",
     "face_limit",

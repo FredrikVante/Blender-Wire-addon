@@ -241,6 +241,20 @@ def main():
     vg.add([v.index for v in tub.data.vertices if v.co.x > 0.0], 1.0, "REPLACE")
     results.append(run_case("tub_weight_paint", tub, render_dir, detail_mode="WEIGHT",
                             segments_min=1, segments_max=4))
+    # Rotated object (like an import with a Y-up axis): the straight top edge
+    # must follow the rim, not world Z, or whole walls get cut away.
+    reset()
+    tub = make_tub()
+    tub.rotation_euler = (math.radians(90.0), 0.0, math.radians(30.0))
+    results.append(run_case("tub_rotated", tub, render_dir))
+    rotated_faces = len(bpy.context.active_object.data.polygons)
+    reset()
+    run_case("tub_upright", make_tub())
+    upright_faces = len(bpy.context.active_object.data.polygons)
+    good = abs(rotated_faces - upright_faces) <= 0.02 * upright_faces
+    print(f"{'ok' if good else 'FAIL':4} tub_rotated: {rotated_faces:,} faces vs {upright_faces:,} "
+          f"upright (same cut expected)")
+    results.append(good)
     from wire_mesh import presets
     for preset in [k for k, v in presets.BUILTIN.items() if v["pattern"] not in ("DIAMOND", "SQUARE")]:
         reset()
