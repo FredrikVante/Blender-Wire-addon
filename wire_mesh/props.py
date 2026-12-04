@@ -116,6 +116,9 @@ class WireMeshSettings(bpy.types.PropertyGroup):
     hide_source: BoolProperty(name="Hide Source", default=True,
                               description="Hide the source object in the viewport and in renders")
 
+    preset_name: StringProperty(name="Preset", options={"HIDDEN"},
+                                description="The preset these settings came from")
+
     # Set on generated wire objects only
     is_wire: BoolProperty(default=False, options={"HIDDEN"})
     source: PointerProperty(type=bpy.types.Object, name="Source",
@@ -130,7 +133,7 @@ SETTING_FIELDS = (
     "segments", "pattern_rotation", "offset_x", "offset_y", "mode", "surface_gap",
     "region_mode", "material_name", "side_mode", "trim_top", "trim_distance",
     "edge_style", "frame_radius", "frame_sides", "band_width", "band_thickness",
-    "units", "unwrap_iterations", "merge_distance", "hide_source",
+    "units", "unwrap_iterations", "merge_distance", "hide_source", "preset_name",
 )
 
 

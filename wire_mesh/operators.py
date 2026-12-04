@@ -167,7 +167,7 @@ class WIREMESH_OT_apply_preset(bpy.types.Operator):
         if values is None:
             self.report({"ERROR"}, f"Preset '{self.name}' not found")
             return {"CANCELLED"}
-        presets.apply(_target_settings(context), values)
+        presets.apply(_target_settings(context), values, self.name)
         if wire_for_context(context.active_object) is not None:
             self.report({"INFO"}, f"Applied '{self.name}'. Click Rebuild to update the mesh.")
         return {"FINISHED"}

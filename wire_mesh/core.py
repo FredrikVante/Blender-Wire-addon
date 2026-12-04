@@ -849,11 +849,54 @@ def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
     uv = me.uv_layers.new(name="UVMap")
     flat_uv = [c / uv_scale for f in face_uv for p in f for c in p]
     uv.data.foreach_set("uv", flat_uv)
+    fix_uv_mirroring(me)
     me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
     me.set_sharp_from_angle(angle=math.radians(40.0))
     me.validate(clean_customdata=False)
     me.update()
     return me
+
+
+def fix_uv_mirroring(me):
+    """Make every face's UVs read the right way round from the outside.
+
+    A face is mirrored when its UV winding runs against its 3D winding (text
+    in a texture would read backwards). Those faces get their U flipped,
+    which keeps the real-size scale. Returns the number of faces fixed.
+    """
+    import numpy as np
+
+    uv_layer = me.uv_layers.active
+    if uv_layer is None or not me.polygons:
+        return 0
+    n_loops = len(me.loops)
+    co = np.empty(len(me.vertices) * 3, dtype=np.float64)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    lv = np.empty(n_loops, dtype=np.int64)
+    me.loops.foreach_get("vertex_index", lv)
+    uv = np.empty(n_loops * 2, dtype=np.float64)
+    uv_layer.data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2)
+    start = np.empty(len(me.polygons), dtype=np.int64)
+    me.polygons.foreach_get("loop_start", start)
+    total = np.empty(len(me.polygons), dtype=np.int64)
+    me.polygons.foreach_get("loop_total", total)
+
+    # Area-weighted UV winding over the face's fan (works for any n-gon).
+    det = np.zeros(len(start))
+    for k in range(1, int(total.max()) - 1):
+        ok = total > k + 1
+        i0, i1, i2 = start[ok], start[ok] + k, start[ok] + k + 1
+        d1, d2 = uv[i1] - uv[i0], uv[i2] - uv[i0]
+        det[ok] += d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+    bad = np.nonzero(det < 0.0)[0]
+    if len(bad) == 0:
+        return 0
+    loops = np.concatenate([np.arange(start[f], start[f] + total[f]) for f in bad])
+    uv[loops, 0] *= -1.0
+    uv_layer.data.foreach_set("uv", uv.ravel())
+    return len(bad)
 
 
 # ---------------------------------------------------------------------------
@@ -929,6 +972,7 @@ def build_frame(bm, radius, sides=8, name="Wire Frame", min_points=6):
         bpy.data.objects.remove(ob)
         bpy.data.curves.remove(cu)
     me.name = name
+    fix_uv_mirroring(me)
     me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
     me.update()
     return me

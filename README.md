@@ -2,7 +2,7 @@
 
 A Blender extension (Blender 5.0+, macOS and Windows) that wraps expanded metal, grids and woven wire cloth onto any surface. It produces a clean, closed solid made only of quads.
 
-Status: **prototype (0.3.0)**.
+Status: **prototype (0.3.1)**.
 
 ![Diamond mesh on the built-in test tub](docs/test_tub.jpg)
 
@@ -33,7 +33,7 @@ Status: **prototype (0.3.0)**.
 
 All sizes are in millimetres. **Auto** units detect CAD and STEP imports with 1 unit = 1 mm.
 
-**Presets:** twelve built-in presets (five sheet patterns, seven weaves). **+** saves the current pattern and edge settings as your own preset, and **−** deletes one. User presets are JSON files in the extension's user folder, so they survive updates and can be shared.
+**Presets:** twelve built-in presets (five sheet patterns, seven weaves), picked from a thumbnail gallery or the List menu. The panel shows which preset the settings came from, and marks it *(edited)* once you change a value. **+** saves the current pattern and edge settings as your own preset, and **−** deletes one. User presets are JSON files in the extension's user folder, so they survive updates and can be shared.
 
 ## Install
 
@@ -47,7 +47,7 @@ Then drag the resulting zip into Blender, or use **Edit > Preferences > Get Exte
 
 ## Tests
 
-The tests run headless on built-in test shapes and on any mesh files you pass in. Each case checks that the output is quads only and closed.
+The tests run headless on built-in test shapes and on any mesh files you pass in. Each case checks that the output is quads only, closed, facing outward, and that no face has mirrored UVs.
 
 ```
 blender -b --factory-startup -P tests/run_tests.py -- [files.fbx ...] [--render out_dir]

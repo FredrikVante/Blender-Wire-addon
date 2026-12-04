@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import bpy
 
-from . import core, presets
+from . import core, presets, previews
 from .props import wire_for_context
 
 
@@ -21,13 +21,15 @@ class WIREMESH_MT_presets(bpy.types.Menu):
 
     def draw(self, context):
         layout = self.layout
-        for name in presets.BUILTIN:
-            layout.operator("wire_mesh.apply_preset", text=name).name = name
+        for name, values in presets.BUILTIN.items():
+            layout.operator("wire_mesh.apply_preset", text=name,
+                            icon_value=previews.icon_id(name, values)).name = name
         user = presets.user_presets()
         if user:
             layout.separator()
-            for name in user:
-                layout.operator("wire_mesh.apply_preset", text=name, icon="USER").name = name
+            for name, values in user.items():
+                layout.operator("wire_mesh.apply_preset", text=name,
+                                icon_value=previews.icon_id(name, values)).name = name
 
 
 class WIREMESH_MT_delete_preset(bpy.types.Menu):
@@ -72,10 +74,20 @@ class WIREMESH_PT_main(bpy.types.Panel):
             col.label(text="Object is in mm but the scene is not", icon="ERROR")
             col.operator("wire_mesh.set_scene_mm", icon="DRIVER_DISTANCE")
 
-        row = layout.row(align=True)
-        row.menu("WIREMESH_MT_presets", icon="PRESET")
-        row.operator("wire_mesh.save_preset", text="", icon="ADD")
-        row.menu("WIREMESH_MT_delete_preset", text="", icon="REMOVE")
+        status, edited = previews.preset_status(s)
+        row = layout.row()
+        row.template_icon_view(context.window_manager, "wire_mesh_gallery",
+                               show_labels=True, scale=5.0, scale_popup=6.0)
+        col = row.column(align=True)
+        col.label(text="Preset:")
+        sub = col.row()
+        sub.alert = edited
+        sub.label(text=status, icon="PRESET" if not edited else "GREASEPENCIL")
+        col.separator()
+        buttons = col.row(align=True)
+        buttons.menu("WIREMESH_MT_presets", text="List", icon="COLLAPSEMENU")
+        buttons.operator("wire_mesh.save_preset", text="", icon="ADD")
+        buttons.menu("WIREMESH_MT_delete_preset", text="", icon="REMOVE")
 
         col = layout.column()
         col.scale_y = 1.5

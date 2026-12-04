@@ -53,6 +53,46 @@ BUILTIN = {
 }
 
 
+# Thumbnail shown for a user preset: the built-in preset with the same pattern.
+PATTERN_THUMB = {}
+for _name, _values in BUILTIN.items():
+    PATTERN_THUMB.setdefault(_values["pattern"], _name)
+
+
+def slug(name):
+    """File-safe form of a preset name (also the thumbnail file name)."""
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "preset"
+
+
+def thumbnail_key(name, values):
+    if name in BUILTIN:
+        return slug(name)
+    base = PATTERN_THUMB.get(values.get("pattern"))
+    return slug(base) if base else None
+
+
+def all_presets():
+    """Built-in then user presets, as an ordered {name: values}."""
+    out = dict(BUILTIN)
+    for name, values in user_presets().items():
+        out.setdefault(name, values)
+    return out
+
+
+def matches(settings, values):
+    """True when `settings` still holds every value of the preset."""
+    for key, value in values.items():
+        if key not in PRESET_FIELDS or not hasattr(settings, key):
+            continue
+        cur = getattr(settings, key)
+        if isinstance(value, float) or isinstance(cur, float):
+            if not math.isclose(float(cur), float(value), rel_tol=1e-4, abs_tol=1e-6):
+                return False
+        elif cur != value:
+            return False
+    return True
+
+
 def preset_dir():
     try:
         return bpy.utils.extension_path_user(__package__, path="presets", create=True)
@@ -80,7 +120,9 @@ def user_presets():
     return out
 
 
-def apply(settings, values):
+def apply(settings, values, name=None):
+    if name is not None and hasattr(settings, "preset_name"):
+        settings.preset_name = name
     for key, value in values.items():
         if key in PRESET_FIELDS and hasattr(settings, key):
             try:
@@ -91,6 +133,8 @@ def apply(settings, values):
 
 def save(name, settings):
     values = {k: getattr(settings, k) for k in PRESET_FIELDS}
+    if hasattr(settings, "preset_name"):
+        settings.preset_name = name
     with open(_file_for(name), "w", encoding="utf-8") as fh:
         json.dump({"name": name, "values": values}, fh, indent=2)
 

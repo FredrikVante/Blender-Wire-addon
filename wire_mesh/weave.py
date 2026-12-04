@@ -13,7 +13,7 @@ import math
 import bpy
 from mathutils import Vector
 
-from .core import WireError, inside_tolerance
+from .core import WireError, fix_uv_mirroring, inside_tolerance
 
 # order: which wire is on top at a crossing. profile: shape between crossings.
 # dutch: warp wires stay straight and the weft wraps around them.
@@ -313,6 +313,7 @@ class _TubeMesh:
         me.from_pydata([tuple(v) for v in self.verts], [], self.faces)
         uv = me.uv_layers.new(name="UVMap")
         uv.data.foreach_set("uv", [c for f in self.uvs for p in f for c in p])
+        fix_uv_mirroring(me)
         me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
         # Round wires stay smooth; only the caps get a hard edge.
         me.set_sharp_from_angle(angle=math.radians(80.0))

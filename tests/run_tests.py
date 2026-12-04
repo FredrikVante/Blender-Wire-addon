@@ -85,14 +85,33 @@ def import_file(path):
     return max(new, key=lambda o: len(o.data.polygons))
 
 
+def mirrored_uv_faces(me):
+    """Faces whose UVs read backwards from the outside (UV winding against
+    the face winding), summed over the face's fan."""
+    uv = me.uv_layers.active.data
+    bad = 0
+    for p in me.polygons:
+        li = list(p.loop_indices)
+        det = 0.0
+        for k in range(1, len(li) - 1):
+            a, b, c = uv[li[0]].uv, uv[li[k]].uv, uv[li[k + 1]].uv
+            det += (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        bad += det < 0.0
+    return bad
+
+
 def check(ob):
     bm = bmesh.new()
     bm.from_mesh(ob.data)
     non_quads = sum(1 for f in bm.faces if len(f.verts) != 4)
     open_edges = sum(1 for e in bm.edges if not e.is_manifold)
+    # Normals must point outward (positive volume), or "mirrored UVs"
+    # would mean nothing.
+    if bm.calc_volume(signed=True) <= 0.0:
+        open_edges += 1_000_000
     n = len(bm.faces)
     bm.free()
-    return n, non_quads, open_edges
+    return n, non_quads, open_edges, mirrored_uv_faces(ob.data)
 
 
 def render(objs, path):
@@ -191,11 +210,11 @@ def check_wire(name, wire):
         print(f"FAIL {name}: no edge object for style {wire.wire_mesh.edge_style}")
         ok = False
     for o in objs:
-        n, nq, oe = check(o)
-        good = bool(n) and nq == 0 and oe == 0
+        n, nq, oe, mu = check(o)
+        good = bool(n) and nq == 0 and oe == 0 and mu == 0
         ok &= good
         print(f"{'ok' if good else 'FAIL':4} {name}: {o.name}: {n:,} faces, {nq} non-quads, "
-              f"{oe} open/non-manifold edges")
+              f"{oe} open/non-manifold edges, {mu} mirrored UV faces")
     return ok
 
 
