@@ -2,7 +2,7 @@
 
 A Blender extension (Blender 5.0+, macOS and Windows) that wraps expanded metal and wire mesh patterns onto any surface. It produces a clean, closed solid made only of quads.
 
-Status: **prototype (0.1.0)**.
+Status: **prototype (0.1.1)**.
 
 ![Diamond mesh on the built-in test tub](docs/test_tub.jpg)
 
@@ -29,7 +29,7 @@ Select a mesh, then use **Object > Add Wire Mesh** or the **Wire Mesh** tab in t
 | Side | Outer Side | Keeps the outside of thick shells |
 | Frame | On, 3 mm radius | Tube along open edges |
 
-Values are in scene units. Typing `6mm` works in any unit setup.
+Sizes are in millimetres. Objects modelled or imported with 1 unit = 1 mm (common for CAD and STEP files) are detected automatically; override with Advanced > Object Units.
 
 ## Install
 

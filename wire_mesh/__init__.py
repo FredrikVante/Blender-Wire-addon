@@ -18,14 +18,14 @@ class WIREMESH_OT_generate(bpy.types.Operator):
 
     # Pattern
     pattern: EnumProperty(name="Pattern", items=core.PATTERNS, default="DIAMOND")
-    cell_width: FloatProperty(name="Cell Width", default=0.006, min=0.0001,
-                              soft_max=0.1, subtype="DISTANCE", unit="LENGTH", precision=4)
-    cell_height: FloatProperty(name="Cell Height", default=0.004, min=0.0001,
-                               soft_max=0.1, subtype="DISTANCE", unit="LENGTH", precision=4)
-    rib_width: FloatProperty(name="Rib Width", default=0.0006, min=0.00001,
-                             soft_max=0.01, subtype="DISTANCE", unit="LENGTH", precision=4)
-    rib_depth: FloatProperty(name="Rib Depth", default=0.0005, min=0.00001,
-                             soft_max=0.01, subtype="DISTANCE", unit="LENGTH", precision=4)
+    cell_width: FloatProperty(name="Cell Width (mm)", default=6.0, min=0.05, soft_max=100.0,
+                              precision=3, description="Cell width in millimetres")
+    cell_height: FloatProperty(name="Cell Height (mm)", default=4.0, min=0.05, soft_max=100.0,
+                               precision=3, description="Cell height in millimetres")
+    rib_width: FloatProperty(name="Rib Width (mm)", default=0.6, min=0.01, soft_max=10.0,
+                             precision=3, description="Rib width in millimetres")
+    rib_depth: FloatProperty(name="Rib Depth (mm)", default=0.5, min=0.01, soft_max=10.0,
+                             precision=3, description="Rib depth (thickness) in millimetres")
     segments: IntProperty(name="Rib Segments", default=3, min=1, max=16,
                           description="Subdivisions along each rib, so ribs bend smoothly over curves")
     pattern_rotation: FloatProperty(name="Rotation", default=0.0, subtype="ANGLE")
@@ -36,9 +36,9 @@ class WIREMESH_OT_generate(bpy.types.Operator):
         items=(("CUT", "Cut Through", "Ribs replace the wall (centred on the surface)"),
                ("RELIEF", "Relief", "Ribs sit on top of the surface")),
         default="CUT")
-    surface_gap: FloatProperty(name="Offset", default=0.0, soft_min=-0.01, soft_max=0.01,
-                               subtype="DISTANCE", unit="LENGTH", precision=4,
-                               description="Extra distance from the surface along its normal")
+    surface_gap: FloatProperty(name="Offset (mm)", default=0.0, soft_min=-10.0, soft_max=10.0,
+                               precision=3,
+                               description="Extra distance from the surface along its normal, in millimetres")
 
     # Region
     region_mode: EnumProperty(
@@ -57,14 +57,20 @@ class WIREMESH_OT_generate(bpy.types.Operator):
     # Frame
     add_frame: BoolProperty(name="Frame", default=True,
                             description="Add a tube along open edges so rib ends are hidden inside it")
-    frame_radius: FloatProperty(name="Frame Radius", default=0.003, min=0.0001,
-                                soft_max=0.02, subtype="DISTANCE", unit="LENGTH", precision=4)
+    frame_radius: FloatProperty(name="Frame Radius (mm)", default=3.0, min=0.05, soft_max=20.0,
+                                precision=3)
     frame_sides: IntProperty(name="Frame Sides", default=12, min=4, max=64)
 
     # Advanced
     unwrap_iterations: IntProperty(name="Flatten Iterations", default=20, min=1, max=200)
-    merge_distance: FloatProperty(name="Weld Distance", default=0.00001, min=0.0,
-                                  subtype="DISTANCE", unit="LENGTH", precision=6)
+    merge_distance: FloatProperty(name="Weld Distance (mm)", default=0.01, min=0.0, soft_max=1.0,
+                                  precision=4)
+    units: EnumProperty(
+        name="Object Units",
+        items=(("AUTO", "Auto", "Detect whether the object is modelled in metres or millimetres"),
+               ("SCENE", "Scene Units", "Use the scene's unit settings (metres by default)"),
+               ("MM", "1 Unit = 1 mm", "The object was modelled or imported with 1 unit per millimetre")),
+        default="AUTO")
     hide_source: BoolProperty(name="Hide Source", default=False,
                               description="Hide the source object in the viewport and in renders")
 
@@ -108,6 +114,7 @@ class WIREMESH_OT_generate(bpy.types.Operator):
         sub.prop(self, "frame_radius")
         sub.prop(self, "frame_sides")
         col = layout.column(heading="Advanced")
+        col.prop(self, "units")
         col.prop(self, "unwrap_iterations")
         col.prop(self, "merge_distance")
         col.prop(self, "hide_source")
@@ -129,7 +136,8 @@ class WIREMESH_OT_generate(bpy.types.Operator):
         for ob in result["objects"]:
             ob.select_set(True)
         context.view_layer.objects.active = src if not self.hide_source else result["objects"][0]
-        msg = f"Wire mesh: {result['faces']:,} faces in {result['seconds']:.1f} s"
+        msg = (f"Wire mesh: {result['faces']:,} faces in {result['seconds']:.1f} s "
+               f"({result['units_label']})")
         if result["non_quads"]:
             msg += f" ({result['non_quads']} non-quad faces)"
             self.report({"WARNING"}, msg)

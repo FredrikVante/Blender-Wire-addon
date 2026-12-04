@@ -154,8 +154,13 @@ def main():
     results.append(run_case("tub_cut", make_tub(), render_dir))
     reset()
     results.append(run_case("tub_relief_square", make_tub(), render_dir, mode="RELIEF",
-                            pattern="SQUARE", cell_width=0.005, cell_height=0.005,
+                            pattern="SQUARE", cell_width=5.0, cell_height=5.0,
                             pattern_rotation=math.radians(45)))
+    reset()
+    tub = make_tub()
+    tub.scale = (1000.0, 1000.0, 1000.0)
+    bpy.ops.object.transform_apply(scale=True)
+    results.append(run_case("tub_mm_units", tub, render_dir))
     for path in files:
         reset()
         ob = import_file(path)

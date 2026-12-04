@@ -571,14 +571,56 @@ def build_frame(bm, radius, sides=8, name="Wire Frame", min_points=6):
 # Top level
 # ---------------------------------------------------------------------------
 
+def units_per_mm(obj, mode="AUTO", scene=None):
+    """Blender units per millimetre for `obj`, and a short label.
+
+    SCENE trusts the scene's unit scale (1 unit = 1 m by default). MM means
+    the object was modelled or imported with 1 unit per millimetre. AUTO uses
+    the scene scale unless that would make the object larger than 20 m, which
+    almost always means a millimetre import (common with CAD and STEP files).
+    """
+    scene = scene or bpy.context.scene
+    scale_length = scene.unit_settings.scale_length or 1.0
+    scene_upm = 0.001 / scale_length
+    if mode == "MM":
+        return 1.0, "1 unit = 1 mm"
+    if mode == "SCENE":
+        return scene_upm, "scene units"
+    corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    size = max((max(c[i] for c in corners) - min(c[i] for c in corners)) for i in range(3))
+    size_m = size * scale_length
+    if size_m > 20.0:
+        return 1.0, "detected 1 unit = 1 mm"
+    return scene_upm, "scene units"
+
+
+class _Scaled:
+    """The operator settings with every millimetre value converted to units."""
+
+    MM_FIELDS = ("cell_width", "cell_height", "rib_width", "rib_depth",
+                 "surface_gap", "frame_radius", "merge_distance")
+
+    def __init__(self, settings, upm):
+        self._s = settings
+        self._upm = upm
+
+    def __getattr__(self, name):
+        value = getattr(self._s, name)
+        if name in self.MM_FIELDS:
+            return value * self._upm
+        return value
+
+
 def generate(obj, settings, collection=None):
     """Run the whole pipeline for `obj`. Returns a dict with created objects
-    and statistics. `settings` is any object with the operator's attributes.
+    and statistics. `settings` is any object with the operator's attributes;
+    sizes are in millimetres.
     """
     t0 = time.perf_counter()
     if obj is None or obj.type != "MESH":
         raise WireError("Select a mesh object")
-    s = settings
+    upm, units_label = units_per_mm(obj, getattr(settings, "units", "AUTO"))
+    s = _Scaled(settings, upm)
     depsgraph = bpy.context.evaluated_depsgraph_get()
     bm = extract_region(obj, depsgraph, s.region_mode, s.material_name,
                         s.side_mode, s.merge_distance)
@@ -623,4 +665,5 @@ def generate(obj, settings, collection=None):
         "faces": len(wire_me.polygons),
         "non_quads": tris,
         "seconds": time.perf_counter() - t0,
+        "units_label": units_label,
     }
