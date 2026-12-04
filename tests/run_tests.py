@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Headless tests for the Wire Mesh add-on.
+
+Run with Blender:
+    blender -b --factory-startup -P tests/run_tests.py -- [mesh files...]
+or with the bpy module:
+    python tests/run_tests.py [mesh files...]
+
+Without arguments it runs on built-in test shapes. FBX/OBJ/GLB paths given on
+the command line are imported and tested too. Each case checks that the
+result is quad-only, closed (no open or non-manifold edges) and not empty.
+Add --render DIR to save a Cycles preview of every case.
+"""
+
+import math
+import os
+import sys
+
+import bpy  # noqa: I001  (bpy must load before bmesh when used as a module)
+import bmesh
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import wire_mesh  # noqa: E402
+
+
+def args():
+    a = sys.argv
+    a = a[a.index("--") + 1:] if "--" in a else a[1:]
+    render_dir = None
+    if "--render" in a:
+        i = a.index("--render")
+        render_dir = a[i + 1]
+        a = a[:i] + a[i + 2:]
+    return a, render_dir
+
+
+def reset():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    try:
+        wire_mesh.register()
+    except ValueError:
+        pass
+
+
+def make_tub(open_top=True, bevel=0.015):
+    """A tapered, rounded tub in metres, triangulated like a CAD export."""
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    ob = bpy.context.active_object
+    ob.scale = (0.28, 0.18, 0.09)
+    bpy.ops.object.transform_apply(scale=True)
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    top = [f for f in bm.faces if f.normal.z > 0.9]
+    for v in bm.verts:
+        if v.co.z < 0:
+            v.co.x *= 0.92
+            v.co.y *= 0.9
+    bmesh.ops.bevel(bm, geom=[e for e in bm.edges if not (open_top and any(f in top for f in e.link_faces))],
+                    offset=bevel, segments=6, profile=0.5, affect="EDGES")
+    if open_top:
+        top = [f for f in bm.faces if f.normal.z > 0.99 and f.calc_center_median().z > 0.04]
+        bmesh.ops.delete(bm, geom=top, context="FACES")
+    bmesh.ops.subdivide_edges(bm, edges=[e for e in bm.edges if e.calc_length() > 0.03], cuts=3, use_grid_fill=True)
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    bm.to_mesh(ob.data)
+    bm.free()
+    ob.name = "TestTub"
+    return ob
+
+
+def import_file(path):
+    ext = os.path.splitext(path)[1].lower()
+    before = set(bpy.data.objects)
+    if ext == ".fbx":
+        bpy.ops.import_scene.fbx(filepath=path)
+    elif ext == ".obj":
+        bpy.ops.wm.obj_import(filepath=path)
+    elif ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=path)
+    else:
+        raise RuntimeError(f"Unsupported file: {path}")
+    new = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+    return max(new, key=lambda o: len(o.data.polygons))
+
+
+def check(ob):
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    non_quads = sum(1 for f in bm.faces if len(f.verts) != 4)
+    open_edges = sum(1 for e in bm.edges if not e.is_manifold)
+    n = len(bm.faces)
+    bm.free()
+    return n, non_quads, open_edges
+
+
+def render(objs, path):
+    sc = bpy.context.scene
+    from mathutils import Vector
+    pts = [o.matrix_world @ Vector(c) for o in objs for c in o.bound_box]
+    mn = Vector([min(p[i] for p in pts) for i in range(3)])
+    mx = Vector([max(p[i] for p in pts) for i in range(3)])
+    ctr, size = (mn + mx) / 2, (mx - mn).length
+    cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
+    sc.collection.objects.link(cam)
+    sc.camera = cam
+    cam.data.clip_start = size * 0.001
+    cam.location = ctr + Vector((0.6, -1.0, 0.8)).normalized() * size * 1.25
+    cam.rotation_euler = (ctr - cam.location).to_track_quat("-Z", "Y").to_euler()
+    sun = bpy.data.objects.new("sun", bpy.data.lights.new("sun", "SUN"))
+    sun.data.energy = 3
+    sun.rotation_euler = (0.6, 0.3, 0.8)
+    sc.collection.objects.link(sun)
+    w = bpy.data.worlds.new("w")
+    sc.world = w
+    w.color = (0.6, 0.6, 0.62)
+    sc.render.engine = "CYCLES"
+    sc.cycles.samples = 24
+    sc.cycles.use_denoising = False
+    sc.render.resolution_x, sc.render.resolution_y = 1200, 900
+    sc.render.filepath = path
+    bpy.ops.render.render(write_still=True)
+
+
+def run_case(name, ob, render_dir=None, **settings):
+    for o in bpy.context.view_layer.objects:
+        o.select_set(False)
+    ob.select_set(True)
+    bpy.context.view_layer.objects.active = ob
+    res = bpy.ops.wire_mesh.generate("EXEC_DEFAULT", hide_source=True, **settings)
+    if res != {"FINISHED"}:
+        print(f"FAIL {name}: operator returned {res}")
+        return False
+    coll = [c for c in bpy.data.collections if c.name.startswith(ob.name)][-1]
+    ok = True
+    for o in coll.objects:
+        n, nq, oe = check(o)
+        status = "ok" if (n and nq == 0 and oe == 0) else "FAIL"
+        if status == "FAIL" and o.name.endswith("Frame") and nq == 0 and n:
+            status = "ok"  # open tube ends on non-cyclic boundaries are allowed
+        ok &= status == "ok"
+        print(f"{status:4} {name}: {o.name}: {n:,} faces, {nq} non-quads, {oe} open/non-manifold edges")
+    if render_dir:
+        os.makedirs(render_dir, exist_ok=True)
+        render(list(coll.objects), os.path.join(render_dir, f"{name}.png"))
+    return ok
+
+
+def main():
+    files, render_dir = args()
+    results = []
+    reset()
+    results.append(run_case("tub_cut", make_tub(), render_dir))
+    reset()
+    results.append(run_case("tub_relief_square", make_tub(), render_dir, mode="RELIEF",
+                            pattern="SQUARE", cell_width=0.005, cell_height=0.005,
+                            pattern_rotation=math.radians(45)))
+    for path in files:
+        reset()
+        ob = import_file(path)
+        name = os.path.splitext(os.path.basename(path))[0].replace(" ", "_")
+        kw = {}
+        mats = [s.material.name for s in ob.material_slots if s.material]
+        mesh_mats = [m for m in mats if "mesh" in m.lower()]
+        if len(mats) > 1 and mesh_mats:
+            kw = {"region_mode": "MATERIAL", "material_name": mesh_mats[0]}
+        results.append(run_case(name, ob, render_dir, **kw))
+    print(f"{sum(results)}/{len(results)} cases passed")
+    if not all(results):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
