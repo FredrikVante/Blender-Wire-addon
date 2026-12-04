@@ -123,27 +123,49 @@ def render(objs, path):
     bpy.ops.render.render(write_still=True)
 
 
-def run_case(name, ob, render_dir=None, **settings):
+def run_case(name, ob, render_dir=None, rebuild=None, **settings):
+    """Generate a wire mesh on `ob` with `settings`, check it, optionally
+    change settings with `rebuild` and rebuild, and check again."""
     for o in bpy.context.view_layer.objects:
         o.select_set(False)
     ob.select_set(True)
     bpy.context.view_layer.objects.active = ob
-    res = bpy.ops.wire_mesh.generate("EXEC_DEFAULT", hide_source=True, **settings)
+    defaults = bpy.context.scene.wire_mesh
+    for k, v in settings.items():
+        setattr(defaults, k, v)
+    res = bpy.ops.wire_mesh.generate()
     if res != {"FINISHED"}:
-        print(f"FAIL {name}: operator returned {res}")
+        print(f"FAIL {name}: generate returned {res}")
         return False
-    coll = [c for c in bpy.data.collections if c.name.startswith(ob.name)][-1]
-    ok = True
-    for o in coll.objects:
-        n, nq, oe = check(o)
-        status = "ok" if (n and nq == 0 and oe == 0) else "FAIL"
-        if status == "FAIL" and o.name.endswith("Frame") and nq == 0 and n:
-            status = "ok"  # open tube ends on non-cyclic boundaries are allowed
-        ok &= status == "ok"
-        print(f"{status:4} {name}: {o.name}: {n:,} faces, {nq} non-quads, {oe} open/non-manifold edges")
+    wire = bpy.context.active_object
+    ok = check_wire(name, wire)
+    if rebuild:
+        for k, v in rebuild.items():
+            setattr(wire.wire_mesh, k, v)
+        res = bpy.ops.wire_mesh.rebuild()
+        if res != {"FINISHED"}:
+            print(f"FAIL {name}: rebuild returned {res}")
+            return False
+        ok &= check_wire(name + " (rebuilt)", wire)
     if render_dir:
         os.makedirs(render_dir, exist_ok=True)
-        render(list(coll.objects), os.path.join(render_dir, f"{name}.png"))
+        objs = [wire] + ([wire.wire_mesh.edge_object] if wire.wire_mesh.edge_object else [])
+        render(objs, os.path.join(render_dir, f"{name}.png"))
+    return ok
+
+
+def check_wire(name, wire):
+    ok = True
+    objs = [wire] + ([wire.wire_mesh.edge_object] if wire.wire_mesh.edge_object else [])
+    if wire.wire_mesh.edge_style != "NONE" and wire.wire_mesh.edge_object is None:
+        print(f"FAIL {name}: no edge object for style {wire.wire_mesh.edge_style}")
+        ok = False
+    for o in objs:
+        n, nq, oe = check(o)
+        good = bool(n) and nq == 0 and oe == 0
+        ok &= good
+        print(f"{'ok' if good else 'FAIL':4} {name}: {o.name}: {n:,} faces, {nq} non-quads, "
+              f"{oe} open/non-manifold edges")
     return ok
 
 
@@ -151,11 +173,16 @@ def main():
     files, render_dir = args()
     results = []
     reset()
-    results.append(run_case("tub_cut", make_tub(), render_dir))
+    results.append(run_case("tub_tube", make_tub(), render_dir,
+                            rebuild={"rib_width": 0.9, "pattern_scale": 150.0, "offset_x": 1.5}))
+    reset()
+    results.append(run_case("tub_band", make_tub(), render_dir, edge_style="BAND",
+                            rebuild={"edge_style": "NONE"}))
     reset()
     results.append(run_case("tub_relief_square", make_tub(), render_dir, mode="RELIEF",
                             pattern="SQUARE", cell_width=5.0, cell_height=5.0,
-                            pattern_rotation=math.radians(45)))
+                            pattern_rotation=math.radians(45), edge_style="NONE",
+                            rebuild={"edge_style": "BAND"}))
     reset()
     tub = make_tub()
     tub.scale = (1000.0, 1000.0, 1000.0)
@@ -170,7 +197,7 @@ def main():
         mesh_mats = [m for m in mats if "mesh" in m.lower()]
         if len(mats) > 1 and mesh_mats:
             kw = {"region_mode": "MATERIAL", "material_name": mesh_mats[0]}
-        results.append(run_case(name, ob, render_dir, **kw))
+        results.append(run_case(name, ob, render_dir, edge_style="BAND", **kw))
     print(f"{sum(results)}/{len(results)} cases passed")
     if not all(results):
         sys.exit(1)

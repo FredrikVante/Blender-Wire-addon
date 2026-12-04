@@ -2,7 +2,7 @@
 
 A Blender extension (Blender 5.0+, macOS and Windows) that wraps expanded metal and wire mesh patterns onto any surface. It produces a clean, closed solid made only of quads.
 
-Status: **prototype (0.1.1)**.
+Status: **prototype (0.2.0)**.
 
 ![Diamond mesh on the built-in test tub](docs/test_tub.jpg)
 
@@ -16,20 +16,21 @@ Status: **prototype (0.1.1)**.
 
 ## Use
 
-Select a mesh, then use **Object > Add Wire Mesh** or the **Wire Mesh** tab in the 3D view sidebar. Adjust the result in the **Adjust Last Operation** panel (F9).
+1. Select a mesh and open the **Wire Mesh** tab in the 3D view sidebar (N).
+2. The panel shows the object's size in mm and the units used. If the object is in millimetres but the scene isn't, it offers **Set Scene to Millimetres**.
+3. Pick a preset or set the values, then click **Add Wire Mesh** (also in the Object menu).
+4. The new wire object keeps its own settings. Select it at any time, change values in the panel and click **Rebuild**. **Use as Defaults** (Advanced) copies its settings to the defaults for new wire meshes.
 
-| Setting | Default | Notes |
-|---|---|---|
-| Pattern | Diamond | Diamond (expanded metal) or square grid |
-| Cell width / height | 6 mm / 4 mm | The diamond's diagonals |
-| Rib width / depth | 0.6 mm / 0.5 mm | |
-| Rib segments | 3 | Loops along each rib, so ribs bend smoothly |
-| Mode | Cut Through | Cut Through centres the ribs on the surface; Relief puts them on top |
-| Region | Whole Object | Or Material, or Selected Faces |
-| Side | Outer Side | Keeps the outside of thick shells |
-| Frame | On, 3 mm radius | Tube along open edges |
+| Section | Settings |
+|---|---|
+| Pattern | Diamond or square grid, cell width and height, rib width and depth, **Scale %** (scales cells and ribs together), rib segments, rotation, **Offset X/Y** |
+| Placement | Cut Through or Relief, surface offset, region (whole object, material, selected faces), outer side only, hide source |
+| Edge | **Straight top edge** (cuts with a horizontal plane a set distance below the top), edge finish: none (ribs end flush), round tube, or flat band |
+| Advanced | Object units (Auto, Scene, 1 unit = 1 mm), flatten iterations, weld distance |
 
-Sizes are in millimetres. Objects modelled or imported with 1 unit = 1 mm (common for CAD and STEP files) are detected automatically; override with Advanced > Object Units.
+All sizes are in millimetres. **Auto** units detect CAD and STEP imports with 1 unit = 1 mm.
+
+**Presets:** five built-in presets. **+** saves the current pattern and edge settings as your own preset, and **−** deletes one. User presets are JSON files in the extension's user folder, so they survive updates and can be shared.
 
 ## Install
 
@@ -47,12 +48,13 @@ The tests run headless on built-in test shapes and on any mesh files you pass in
 
 ```
 blender -b --factory-startup -P tests/run_tests.py -- [files.fbx ...] [--render out_dir]
+blender -b --factory-startup -P tests/ui_smoke.py
 ```
 
 ## Roadmap
 
 - More patterns: hexagon, slots, round perforation, plain and twill wicker weave with over/under
-- Rib tilt for the expanded-metal look
-- Use the object's own frame faces (Material mode) instead of a generated tube
-- A live, non-destructive version (Geometry Nodes) with a viewport preview at lower density
-- Presets and an exact per-region layout mode (walls as a strip, floor planar)
+- Rib tilt and rounded rib profiles for the expanded-metal look
+- Use the object's own frame faces (Material mode) instead of a generated edge
+- Live preview while dragging values, edge fade, painted density
+- An exact per-region layout mode (walls as a strip, floor planar)

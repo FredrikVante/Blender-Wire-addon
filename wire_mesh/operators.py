@@ -1,0 +1,239 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+import bpy
+from bpy.props import StringProperty
+
+from . import core, presets
+from .props import copy_settings, wire_object_for
+
+
+def _target_settings(context):
+    """Settings the panel is editing: the active wire's, or the scene defaults."""
+    wire = wire_object_for(context.active_object)
+    return wire.wire_mesh if wire is not None else context.scene.wire_mesh
+
+
+def _report_result(op, res):
+    msg = f"Wire mesh: {res.faces:,} faces in {res.seconds:.1f} s ({res.units_label})"
+    if res.non_quads:
+        op.report({"WARNING"}, msg + f", {res.non_quads} non-quad faces")
+    else:
+        op.report({"INFO"}, msg)
+
+
+def _replace_mesh(ob, new_me):
+    old = ob.data
+    for mat in old.materials:
+        new_me.materials.append(mat)
+    ob.data = new_me
+    if old.users == 0:
+        bpy.data.meshes.remove(old)
+
+
+def _remove_object(ob):
+    me = ob.data
+    bpy.data.objects.remove(ob)
+    if me is not None and me.users == 0:
+        bpy.data.meshes.remove(me)
+
+
+class WIREMESH_OT_generate(bpy.types.Operator):
+    """Build a wire mesh on the active object using the settings in the Wire Mesh panel"""
+
+    bl_idname = "wire_mesh.generate"
+    bl_label = "Add Wire Mesh"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        return ob is not None and ob.type == "MESH" and wire_object_for(ob) is None
+
+    def execute(self, context):
+        src = context.active_object
+        if src.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        settings = context.scene.wire_mesh
+        try:
+            res = core.generate(src, settings)
+        except core.WireError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+        coll = bpy.data.collections.new(f"{src.name} Wire Mesh")
+        context.scene.collection.children.link(coll)
+        wire = bpy.data.objects.new(res.wire_mesh.name, res.wire_mesh)
+        coll.objects.link(wire)
+        if src.active_material is not None:
+            wire.data.materials.append(src.active_material)
+        copy_settings(settings, wire.wire_mesh)
+        wire.wire_mesh.is_wire = True
+        wire.wire_mesh.source = src
+        if res.edge_mesh is not None:
+            edge = bpy.data.objects.new(res.edge_mesh.name, res.edge_mesh)
+            coll.objects.link(edge)
+            if src.active_material is not None:
+                edge.data.materials.append(src.active_material)
+            wire.wire_mesh.edge_object = edge
+
+        if settings.hide_source:
+            src.hide_set(True)
+            src.hide_render = True
+        for ob in context.view_layer.objects:
+            ob.select_set(False)
+        wire.select_set(True)
+        context.view_layer.objects.active = wire
+        _report_result(self, res)
+        return {"FINISHED"}
+
+
+class WIREMESH_OT_rebuild(bpy.types.Operator):
+    """Rebuild the active wire mesh with its current settings"""
+
+    bl_idname = "wire_mesh.rebuild"
+    bl_label = "Rebuild"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return wire_object_for(context.active_object) is not None
+
+    def execute(self, context):
+        wire = wire_object_for(context.active_object)
+        s = wire.wire_mesh
+        src = s.source
+        if src is None or src.name not in bpy.data.objects:
+            self.report({"ERROR"}, "The source object of this wire mesh is gone")
+            return {"CANCELLED"}
+        try:
+            res = core.generate(src, s)
+        except core.WireError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+        _replace_mesh(wire, res.wire_mesh)
+        edge = s.edge_object
+        if res.edge_mesh is None:
+            if edge is not None:
+                s.edge_object = None
+                _remove_object(edge)
+        elif edge is not None:
+            _replace_mesh(edge, res.edge_mesh)
+        else:
+            edge = bpy.data.objects.new(res.edge_mesh.name, res.edge_mesh)
+            for coll in wire.users_collection:
+                coll.objects.link(edge)
+            for mat in wire.data.materials:
+                edge.data.materials.append(mat)
+            s.edge_object = edge
+
+        if s.hide_source:
+            src.hide_set(True)
+            src.hide_render = True
+        else:
+            src.hide_set(False)
+            src.hide_render = False
+        _report_result(self, res)
+        return {"FINISHED"}
+
+
+class WIREMESH_OT_copy_to_defaults(bpy.types.Operator):
+    """Use this wire mesh's settings as the defaults for new wire meshes"""
+
+    bl_idname = "wire_mesh.copy_to_defaults"
+    bl_label = "Use as Defaults"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return wire_object_for(context.active_object) is not None
+
+    def execute(self, context):
+        copy_settings(wire_object_for(context.active_object).wire_mesh, context.scene.wire_mesh)
+        self.report({"INFO"}, "Settings copied to the defaults for new wire meshes")
+        return {"FINISHED"}
+
+
+class WIREMESH_OT_apply_preset(bpy.types.Operator):
+    """Apply a preset to the settings shown in the panel"""
+
+    bl_idname = "wire_mesh.apply_preset"
+    bl_label = "Apply Preset"
+    bl_options = {"REGISTER", "UNDO"}
+
+    name: StringProperty()
+
+    def execute(self, context):
+        values = presets.BUILTIN.get(self.name) or presets.user_presets().get(self.name)
+        if values is None:
+            self.report({"ERROR"}, f"Preset '{self.name}' not found")
+            return {"CANCELLED"}
+        presets.apply(_target_settings(context), values)
+        if wire_object_for(context.active_object) is not None:
+            self.report({"INFO"}, f"Applied '{self.name}'. Click Rebuild to update the mesh.")
+        return {"FINISHED"}
+
+
+class WIREMESH_OT_save_preset(bpy.types.Operator):
+    """Save the current pattern and edge settings as a preset"""
+
+    bl_idname = "wire_mesh.save_preset"
+    bl_label = "Save Preset"
+
+    name: StringProperty(name="Name", default="My preset")
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        if not self.name.strip():
+            self.report({"ERROR"}, "Give the preset a name")
+            return {"CANCELLED"}
+        presets.save(self.name.strip(), _target_settings(context))
+        self.report({"INFO"}, f"Saved preset '{self.name.strip()}'")
+        return {"FINISHED"}
+
+
+class WIREMESH_OT_delete_preset(bpy.types.Operator):
+    """Delete one of your saved presets"""
+
+    bl_idname = "wire_mesh.delete_preset"
+    bl_label = "Delete Preset"
+
+    name: StringProperty()
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        if presets.delete(self.name):
+            self.report({"INFO"}, f"Deleted preset '{self.name}'")
+            return {"FINISHED"}
+        self.report({"ERROR"}, f"Preset '{self.name}' not found")
+        return {"CANCELLED"}
+
+
+class WIREMESH_OT_set_scene_mm(bpy.types.Operator):
+    """Set the scene to millimetres (Unit Scale 0.001), so 1 unit = 1 mm everywhere in Blender"""
+
+    bl_idname = "wire_mesh.set_scene_mm"
+    bl_label = "Set Scene to Millimetres"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        us = context.scene.unit_settings
+        us.system = "METRIC"
+        us.scale_length = 0.001
+        us.length_unit = "MILLIMETERS"
+        self.report({"INFO"}, "Scene units set to millimetres (1 unit = 1 mm)")
+        return {"FINISHED"}
+
+
+classes = (
+    WIREMESH_OT_generate,
+    WIREMESH_OT_rebuild,
+    WIREMESH_OT_copy_to_defaults,
+    WIREMESH_OT_apply_preset,
+    WIREMESH_OT_save_preset,
+    WIREMESH_OT_delete_preset,
+    WIREMESH_OT_set_scene_mm,
+)
