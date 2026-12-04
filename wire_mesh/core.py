@@ -1,0 +1,1653 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Geometry core of the Wire Mesh add-on.
+
+Pipeline:
+1. Extract the target region of the source object (all faces, a material, or
+   the selected faces), clean it, and optionally keep only its outer side.
+2. Flatten the region into one 2D sheet with a minimum-stretch (SLIM) unwrap,
+   scaled to real size, like the flat metal sheet before it is pressed.
+3. Build the pattern in that flat space as a quad-only lattice: grid lines at
+   every rib edge, with the hole cells left out.
+4. Wrap every lattice vertex back onto the surface and extrude it to a closed,
+   quad-only solid.
+5. Optionally add a frame tube along the region's open boundary, so rib ends
+   are buried inside it instead of being cut.
+
+Everything here works on data, not on the UI, so it can run headless.
+"""
+
+import math
+import time
+
+import bmesh
+import bpy
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+from mathutils.geometry import barycentric_transform
+
+
+class WireError(Exception):
+    """A problem the user can fix (shown as an error report)."""
+
+
+class TooDense(WireError):
+    """The pattern would produce more faces than the limit allows."""
+
+    def __init__(self, estimate, limit):
+        super().__init__(f"The wire mesh would have about {estimate:,} faces "
+                         f"(limit {limit:,})")
+        self.estimate = estimate
+        self.limit = limit
+
+
+DEFAULT_FACE_LIMIT = 4_000_000
+
+WEIGHT_LAYER = "wire_weight"
+
+
+# ---------------------------------------------------------------------------
+# 1. Region
+# ---------------------------------------------------------------------------
+
+def extract_region(obj, depsgraph, region_mode="ALL", material_name="",
+                   side_mode="AUTO", merge_distance=1e-5, trim_distance=None,
+                   weight_group=None, notes=None, trim_axis="AUTO", seam_gap=0.0):
+    """Return a cleaned bmesh in world space holding only the target region.
+
+    With `weight_group`, that vertex group's weights are copied into a float
+    layer named WEIGHT_LAYER, which follows the vertices through clean-up.
+    """
+    eval_obj = obj.evaluated_get(depsgraph)
+    me = eval_obj.to_mesh()
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    eval_obj.to_mesh_clear()
+    if weight_group is not None:
+        vg = obj.vertex_groups.get(weight_group)
+        if vg is None:
+            bm.free()
+            raise WireError(f"'{obj.name}' has no vertex group '{weight_group}'. "
+                            f"Click Paint Detail to create and paint it.")
+        layer = bm.verts.layers.float.new(WEIGHT_LAYER)
+        deform = bm.verts.layers.deform.active
+        if deform is not None:
+            gi = vg.index
+            for v in bm.verts:
+                v[layer] = v[deform].get(gi, 0.0)
+    bm.transform(obj.matrix_world)
+
+    if region_mode == "MATERIAL":
+        slots = {i for i, s in enumerate(obj.material_slots)
+                 if s.material is not None and s.material.name == material_name}
+        if not slots:
+            bm.free()
+            raise WireError(f"Material '{material_name}' is not used by '{obj.name}'")
+        drop = [f for f in bm.faces if f.material_index not in slots]
+    elif region_mode == "SELECTED":
+        drop = [f for f in bm.faces if not f.select]
+    else:
+        drop = []
+    if drop:
+        bmesh.ops.delete(bm, geom=drop, context="FACES_ONLY")
+    _delete_loose(bm)
+    if not bm.faces:
+        bm.free()
+        raise WireError("The chosen region has no faces")
+
+    # CAD exports often split vertices along hard edges; weld them so the
+    # region is one connected surface.
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=merge_distance)
+    bmesh.ops.dissolve_degenerate(bm, dist=merge_distance * 0.1, edges=bm.edges)
+    _delete_loose(bm)
+
+    if side_mode == "AUTO":
+        _keep_outer_side(bm)
+    if seam_gap > merge_distance:
+        close_slits(bm, seam_gap)
+    dropped = _drop_small_components(bm)
+    if trim_distance is not None and bm.verts:
+        _trim_top(bm, trim_distance, trim_up_axis(bm, obj, trim_axis))
+        dropped_after_trim = _drop_small_components(bm)
+    else:
+        dropped_after_trim = 0.0
+    if notes is not None:
+        if dropped > 0.02:
+            notes.append(f"{dropped:.0%} of the surface was left out: small loose pieces. "
+                         f"Try a larger Weld Distance (Advanced)")
+        if dropped_after_trim > 0.02:
+            notes.append(f"{dropped_after_trim:.0%} of the surface was left out because the "
+                         f"Straight Top Edge cut it into small pieces. Try turning it off")
+    bm.normal_update()
+    if len(bm.faces) == 0:
+        bm.free()
+        raise WireError("Nothing left of the region after clean-up")
+    return bm
+
+
+def _delete_loose(bm):
+    loose_e = [e for e in bm.edges if not e.link_faces]
+    if loose_e:
+        bmesh.ops.delete(bm, geom=loose_e, context="EDGES")
+    loose_v = [v for v in bm.verts if not v.link_faces]
+    if loose_v:
+        bmesh.ops.delete(bm, geom=loose_v, context="VERTS")
+
+
+def _keep_outer_side(bm):
+    """For thin shells (inner and outer wall), keep the faces facing outward.
+
+    A face counts as outer when its normal agrees with the normal of the
+    nearest convex-hull face. Single-sided sheets whose normals point inward
+    are detected and kept as they are.
+    """
+    hull = bmesh.new()
+    for v in bm.verts:
+        hull.verts.new(v.co)
+    try:
+        bmesh.ops.convex_hull(hull, input=hull.verts[:])
+    except Exception:  # degenerate (flat) input
+        hull.free()
+        return
+    _delete_loose(hull)
+    if len(hull.faces) < 4:
+        hull.free()
+        return
+    bmesh.ops.recalc_face_normals(hull, faces=hull.faces[:])
+    hull.normal_update()
+    bvh = BVHTree.FromBMesh(hull)
+
+    bm.normal_update()
+    pos, neg = [], []
+    pos_area = neg_area = 0.0
+    for f in bm.faces:
+        hit = bvh.find_nearest(f.calc_center_median())
+        if hit[0] is None:
+            continue
+        d = f.normal.dot(hit[1])
+        a = f.calc_area()
+        if d > 0.25:
+            pos.append(f)
+            pos_area += a
+        elif d < -0.25:
+            neg.append(f)
+            neg_area += a
+    hull.free()
+
+    total = pos_area + neg_area
+    if total == 0.0:
+        return
+    if pos_area < 0.1 * total:
+        # One-sided sheet with inward normals: keep it and flip it outward.
+        keep = set(neg)
+        bmesh.ops.reverse_faces(bm, faces=neg)
+    else:
+        keep = set(pos)
+    drop = [f for f in bm.faces if f not in keep]
+    if drop:
+        bmesh.ops.delete(bm, geom=drop, context="FACES_ONLY")
+    _delete_loose(bm)
+
+
+def _trim_top(bm, distance, up):
+    """Cut the region with a plane `distance` below its top, square to `up`.
+
+    This gives the pattern a perfectly straight top edge, instead of
+    following the uneven border of the CAD triangles near a rim.
+    """
+    heights = [v.co.dot(up) for v in bm.verts]
+    top, bottom = max(heights), min(heights)
+    if distance <= 0.0 or top - distance <= bottom:
+        return
+    bmesh.ops.bisect_plane(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:],
+                           plane_co=up * (top - distance), plane_no=up,
+                           clear_outer=True)
+    _delete_loose(bm)
+
+
+def trim_up_axis(bm, obj, mode="AUTO"):
+    """Which way is "up" for the straight top edge, as a world-space unit vector.
+
+    AUTO fits a plane through the region's longest open edge (the rim of a
+    basket) and points away from the rest of the surface, so it works however
+    the object is rotated. OBJECT uses the object's own Z axis, WORLD the
+    world Z axis.
+    """
+    world_z = Vector((0.0, 0.0, 1.0))
+    if mode == "WORLD":
+        return world_z
+    if mode == "OBJECT":
+        v = obj.matrix_world.to_3x3() @ world_z
+        return v.normalized() if v.length > 1e-12 else world_z
+    import numpy as np
+
+    loops = boundary_loops(bm)
+    if not loops:
+        return world_z
+
+    def loop_length(lp):
+        pts, cyclic = lp
+        n = len(pts)
+        return sum((pts[(i + 1) % n] - pts[i]).length for i in range(n if cyclic else n - 1))
+
+    def plane_of(pts):
+        arr = np.array([tuple(p) for p in pts])
+        centre = arr.mean(axis=0)
+        vals, vecs = np.linalg.eigh(np.cov((arr - centre).T))
+        return Vector(centre), Vector(vecs[:, 0]), vals
+
+    area_sum, mass = 0.0, Vector((0.0, 0.0, 0.0))
+    for f in bm.faces:
+        a = f.calc_area()
+        mass += f.calc_center_median() * a
+        area_sum += a
+    if area_sum > 0.0:
+        mass /= area_sum
+
+    # 1. The longest flat open edge: the rim of a basket.
+    lengths = [loop_length(lp) for lp in loops]
+    longest = max(lengths)
+    for lp, length in sorted(zip(loops, lengths), key=lambda x: -x[1]):
+        if length < 0.5 * longest or len(lp[0]) < 3:
+            break
+        centre, normal, vals = plane_of(lp[0])
+        if vals[0] <= (0.01 ** 2) * vals[1] and normal.length > 1e-12:
+            normal.normalize()
+            if (centre - mass).dot(normal) < 0.0:
+                normal = -normal
+            return normal
+
+    # 2. No flat rim (a seam runs down from it, or a rolled lip): of a few
+    # likely axes, the one the open edges sit highest along, since a rim is
+    # at the top of a basket. Candidates are the object and world axes and
+    # the axes of the surface normals (the least-used one is up for walls
+    # with no floor).
+    cov = np.zeros((3, 3))
+    for f in bm.faces:
+        n = np.array(tuple(f.normal))
+        cov += f.calc_area() * np.outer(n, n)
+    _, vecs = np.linalg.eigh(cov)
+    m3 = obj.matrix_world.to_3x3()
+    cands = [Vector(vecs[:, k]) for k in range(3)]
+    cands += [m3 @ Vector(ax) for ax in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
+    cands += [Vector((1.0, 0.0, 0.0)), Vector((0.0, 1.0, 0.0)), world_z]
+    rim = [lp for lp, length in zip(loops, lengths) if length >= 0.5 * longest]
+    coords = np.array([tuple(v.co) for v in bm.verts])
+    best, best_score = world_z, -1.0
+    for axis in cands:
+        if axis.length < 1e-12:
+            continue
+        axis = axis.normalized()
+        for a in (axis, -axis):
+            h = coords @ np.array(tuple(a))
+            lo, span = h.min(), h.max() - h.min()
+            if span <= 0.0:
+                continue
+            total, weight = 0.0, 0.0
+            for pts, cyclic in rim:
+                n = len(pts)
+                for i in range(n if cyclic else n - 1):
+                    p, q = pts[i], pts[(i + 1) % n]
+                    w = (q - p).length
+                    total += w * (((p + q) * 0.5).dot(a) - lo) / span
+                    weight += w
+            if weight <= 0.0:
+                continue
+            # Ties (a flat sheet) go to the axis nearest world Z.
+            score = total / weight + 0.02 * a.dot(world_z)
+            if score > best_score:
+                best, best_score = a, score
+    return best
+
+
+def _pieces(bm):
+    """Connected piece number of every vertex."""
+    piece = {}
+    pid = 0
+    for v0 in bm.verts:
+        if v0 in piece:
+            continue
+        piece[v0] = pid
+        stack = [v0]
+        while stack:
+            v = stack.pop()
+            for e in v.link_edges:
+                o = e.other_vert(v)
+                if o not in piece:
+                    piece[o] = pid
+                    stack.append(o)
+        pid += 1
+    return piece
+
+
+def close_slits(bm, gap):
+    """Fill thin slits: open edges of one piece that run side by side less
+    than `gap` apart, such as the seam of a rolled sheet-metal bin that the
+    CAD model leaves open. New faces bridge the slit, so the pattern runs
+    across it; nothing else moves. A lapped seam (the ends laid over each
+    other) is left alone: basket wrap handles it. Returns the number of faces
+    added."""
+    from mathutils.bvhtree import BVHTree
+    from mathutils.geometry import intersect_point_line
+    from mathutils.kdtree import KDTree
+
+    edges = [e for e in bm.edges if e.is_boundary]
+    if not edges:
+        return 0
+    piece = _pieces(bm)
+
+    verts = {v for e in edges for v in e.verts}
+    nbr = {v: [e.other_vert(v) for e in v.link_edges if e.is_boundary] for v in verts}
+
+    def near_along(v):
+        """Vertices less than 3 * gap away from v along the open edge."""
+        seen = {v: 0.0}
+        frontier = [v]
+        while frontier:
+            nxt = []
+            for x in frontier:
+                for o in nbr.get(x, ()):
+                    d = seen[x] + (o.co - x.co).length
+                    if d < 3.0 * gap and d < seen.get(o, math.inf):
+                        seen[o] = d
+                        nxt.append(o)
+            frontier = nxt
+        return seen
+
+    def tangent(v):
+        ns = nbr[v]
+        if len(ns) != 2:
+            return None
+        t = ns[1].co - ns[0].co
+        return t.normalized() if t.length > 1e-12 else None
+
+    kd_items = []
+    for i, e in enumerate(edges):
+        a, b = e.verts[0].co, e.verts[1].co
+        n = max(1, int(math.ceil((b - a).length / gap)))
+        for k in range(n + 1):
+            kd_items.append((a.lerp(b, k / n), i))
+    kd = KDTree(len(kd_items))
+    for co, i in kd_items:
+        kd.insert(co, i)
+    kd.balance()
+
+    tree = BVHTree.FromBMesh(bm)
+    bm.verts.index_update()
+    partner = {}
+    splits = {}
+    for v in sorted(verts, key=lambda x: x.index):
+        tv = tangent(v)
+        if tv is None:
+            continue
+        close = near_along(v)
+        best = None
+        for _co, i, _d in kd.find_range(v.co, gap * 1.5):
+            e = edges[i]
+            a, b = e.verts
+            if a in close or b in close or piece[a] != piece[v]:
+                continue
+            d_edge = b.co - a.co
+            if d_edge.length < 1e-12 or abs(tv.dot(d_edge.normalized())) < 0.7:
+                continue  # not running alongside
+            p, t = intersect_point_line(v.co, a.co, b.co)
+            if not -0.02 <= t <= 1.02:
+                continue  # beyond the edge's end: the edges only line up end to end
+            t = min(max(t, 0.0), 1.0)
+            off = a.co.lerp(b.co, t) - v.co
+            dist = off.length
+            if dist > gap or dist < 1e-12:
+                continue
+            if abs(off.normalized().dot(v.normal)) > 0.5:
+                continue  # across the thickness, not across the surface
+            hit = tree.find_nearest(v.co + off * 0.5)
+            if hit[0] is not None and hit[3] < 0.25 * dist:
+                continue  # surface in between: the edges overlap (a lap), no slit
+            if best is None or dist < best[0]:
+                best = (dist, e, t)
+        if best is None:
+            continue
+        _, e, t = best
+        length = e.calc_length()
+        snap = min(gap * 0.25, length * 0.3)
+        if t * length <= snap:
+            partner[v] = e.verts[0]
+        elif (1.0 - t) * length <= snap:
+            partner[v] = e.verts[1]
+        else:
+            splits.setdefault(e, []).append((t, v))
+
+    # Split edges where a vertex across the slit meets them.
+    for e, items in splits.items():
+        items.sort(key=lambda x: x[0])
+        a, b = e.verts
+        cur, done = e, 0.0
+        for t, v in items:
+            f = (t - done) / (1.0 - done) if done < 1.0 else 0.0
+            if not 1e-6 < f < 1.0 - 1e-6:
+                continue
+            _e, new_v = bmesh.utils.edge_split(cur, a, f)
+            piece[new_v] = piece[a]
+            partner[v] = new_v
+            partner[new_v] = v
+            cur = next((x for x in new_v.link_edges if x.other_vert(new_v) is b), None)
+            if cur is None:
+                break
+            a, done = new_v, t
+    if not partner:
+        return 0
+    # Endpoints snapped to keep their own partner; give the others one back.
+    for v, w in list(partner.items()):
+        partner.setdefault(w, v)
+
+    made = 0
+    done_sets = set()
+    for e in [e for e in bm.edges if e.is_boundary]:
+        x, y = e.verts
+        px, py = partner.get(x), partner.get(y)
+        if px is None or py is None:
+            continue
+        if px is py:
+            ring = [x, y, px]
+        else:
+            link = bm.edges.get((px, py))
+            if link is None or not link.is_boundary:
+                continue
+            ring = [x, y, py, px]
+        if len(set(ring)) != len(ring):
+            continue
+        key = frozenset(ring)
+        if key in done_sets or bm.faces.get(ring) is not None:
+            continue
+        # Match the winding of the face already on the edge x-y.
+        lp = e.link_loops[0]
+        if lp.vert is x:  # that face runs x -> y, so the new one runs y -> x
+            ring = [y, x] + ring[2:][::-1]
+        try:
+            bm.faces.new(ring)
+        except ValueError:
+            continue
+        done_sets.add(key)
+        made += 1
+    if made:
+        bm.normal_update()
+    return made
+
+
+MIN_PART = 0.03  # pieces smaller than this share of the area are left out
+
+
+def _drop_small_components(bm, min_fraction=MIN_PART):
+    """Delete connected pieces smaller than `min_fraction` of the total area
+    (loose bits of CAD exports). Every larger piece is kept and gets its own
+    pattern, like the walls and the bottom plate of a bin. Returns the
+    fraction of the area that was deleted."""
+    seen = set()
+    comps = []
+    for f in bm.faces:
+        if f in seen:
+            continue
+        stack, comp, area = [f], [], 0.0
+        seen.add(f)
+        while stack:
+            x = stack.pop()
+            comp.append(x)
+            area += x.calc_area()
+            for e in x.edges:
+                for g in e.link_faces:
+                    if g not in seen:
+                        seen.add(g)
+                        stack.append(g)
+        comps.append((area, comp))
+    if len(comps) <= 1:
+        return 0.0
+    total = sum(a for a, _ in comps)
+    if total <= 0.0:
+        return 0.0
+    drop = [f for a, c in comps if a < min_fraction * total for f in c]
+    if not drop:
+        return 0.0
+    bmesh.ops.delete(bm, geom=drop, context="FACES_ONLY")
+    _delete_loose(bm)
+    return sum(a for a, c in comps if a < min_fraction * total) / total
+
+
+# ---------------------------------------------------------------------------
+# 2. Flatten
+# ---------------------------------------------------------------------------
+
+class FlatSheet:
+    """The region as triangles, with a real-size UV for every corner."""
+
+    def __init__(self, tris_uv, tris_pos, tris_nrm, boundary=(), tris_w=None):
+        self.tris_uv = tris_uv      # list of 3-tuples of Vector (u, v, 0)
+        self.tris_pos = tris_pos    # list of 3-tuples of Vector (world)
+        self.tris_nrm = tris_nrm    # list of 3-tuples of Vector (vertex normals)
+        self.boundary = boundary    # list of ([(u, v), ...], cyclic)
+        self.tris_w = tris_w        # list of 3-tuples of painted weights, or None
+        verts, polys = [], []
+        for tri in tris_uv:
+            base = len(verts)
+            verts.extend(tri)
+            polys.append((base, base + 1, base + 2))
+        self.bvh = BVHTree.FromPolygons(verts, polys, all_triangles=True)
+        us = [p.x for t in tris_uv for p in t]
+        vs = [p.y for t in tris_uv for p in t]
+        self.bounds = (min(us), min(vs), max(us), max(vs))
+
+    def inside(self, u, v, tolerance):
+        hit = self.bvh.find_nearest(Vector((u, v, 0.0)), max(tolerance, 1e-9))
+        return hit[0] is not None
+
+    def nearest(self, u, v):
+        """Closest point of the sheet (on its border when outside)."""
+        hit = self.bvh.find_nearest(Vector((u, v, 0.0)))
+        return (hit[0].x, hit[0].y), hit[3]
+
+    def to_surface(self, u, v):
+        """Map a flat (u, v) point to a world position and unit normal."""
+        p = Vector((u, v, 0.0))
+        hit = self.bvh.find_nearest(p)
+        i = hit[2]
+        a, b, c = self.tris_uv[i]
+        pa, pb, pc = self.tris_pos[i]
+        na, nb, nc = self.tris_nrm[i]
+        if abs((b - a).cross(c - a).z) <= 1e-12 * max((b - a).length_squared, 1e-30):
+            # Collapsed in flat space: no way to interpolate, use the corner.
+            k = min(range(3), key=lambda j: ((a, b, c)[j] - p).length_squared)
+            nrm = (na, nb, nc)[k].normalized()
+            return (pa, pb, pc)[k].copy(), nrm if nrm.length > 0.5 else Vector((0.0, 0.0, 1.0))
+        if hit[3] > 0.0:
+            # Outside the sheet: extrapolate only a little past the nearest
+            # triangle. A thin triangle on the border would fling the point
+            # far away, so far outside use the nearest point on it instead.
+            area = (b - a).cross(c - a).z
+            wts = ((b - p).cross(c - p).z / area, (c - p).cross(a - p).z / area,
+                   (a - p).cross(b - p).z / area)
+            if min(wts) < -0.5:
+                p = hit[0]
+        pos = barycentric_transform(p, a, b, c, pa, pb, pc)
+        nrm = barycentric_transform(p, a, b, c, na, nb, nc)
+        if nrm.length_squared < 1e-20:
+            nrm = (pb - pa).cross(pc - pa)
+        nrm.normalize()
+        return pos, nrm
+
+    def weight(self, u, v):
+        """Painted detail weight (0 to 1) at a flat point; 0 when not painted."""
+        if self.tris_w is None:
+            return 0.0
+        p = Vector((u, v, 0.0))
+        hit = self.bvh.find_nearest(p)
+        i = hit[2]
+        wa, wb, wc = self.tris_w[i]
+        w = barycentric_transform(p, *self.tris_uv[i], Vector((wa, 0.0, 0.0)),
+                                  Vector((wb, 0.0, 0.0)), Vector((wc, 0.0, 0.0))).x
+        return min(max(w, 0.0), 1.0)
+
+
+def flatten(bm, iterations=20, align_axis=Vector((1.0, 0.0, 0.0)), rotation=0.0):
+    """Unwrap the region into one sheet, scaled so 1 UV unit = 1 world unit."""
+    work = bm.copy()
+    bmesh.ops.triangulate(work, faces=work.faces[:])
+    work.normal_update()
+
+    me = bpy.data.meshes.new("_wire_flatten_tmp")
+    work.to_mesh(me)
+    work.free()
+    tmp = bpy.data.objects.new("_wire_flatten_tmp", me)
+    scene = bpy.context.scene
+    scene.collection.objects.link(tmp)
+    view_layer = bpy.context.view_layer
+    prev_active = view_layer.objects.active
+    prev_selected = [o for o in view_layer.objects if o.select_get()]
+    try:
+        for o in prev_selected:
+            o.select_set(False)
+        tmp.select_set(True)
+        view_layer.objects.active = tmp
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.uv.unwrap(method="MINIMUM_STRETCH", fill_holes=False,
+                          correct_aspect=False, margin=0.0,
+                          iterations=iterations)
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+        uv_layer = me.uv_layers.active.data
+        normals = [Vector(v.normal) for v in me.vertices]
+        attr = me.attributes.get(WEIGHT_LAYER)
+        weights = None
+        if attr is not None and attr.domain == "POINT":
+            weights = [0.0] * len(me.vertices)
+            attr.data.foreach_get("value", weights)
+
+        # Open border of the region, as chains of vertex indices.
+        edge_faces = {}
+        for poly in me.polygons:
+            for key in poly.edge_keys:
+                edge_faces[key] = edge_faces.get(key, 0) + 1
+        vert_uv = {}
+        for loop, luv in zip(me.loops, uv_layer):
+            vert_uv.setdefault(loop.vertex_index, (luv.uv.x, luv.uv.y))
+        border_loops = _chain_edges([k for k, n in edge_faces.items() if n == 1])
+        tris_uv, tris_pos, tris_nrm = [], [], []
+        tris_w = [] if weights is not None else None
+        area3, area2 = 0.0, 0.0
+        for poly in me.polygons:
+            li = list(poly.loop_indices)
+            vi = [me.loops[k].vertex_index for k in li]
+            uvs = [Vector((uv_layer[k].uv.x, uv_layer[k].uv.y, 0.0)) for k in li]
+            ps = [me.vertices[k].co.copy() for k in vi]
+            tris_uv.append(tuple(uvs))
+            tris_pos.append(tuple(ps))
+            tris_nrm.append(tuple(normals[k] for k in vi))
+            if tris_w is not None:
+                tris_w.append(tuple(weights[k] for k in vi))
+            area3 += (ps[1] - ps[0]).cross(ps[2] - ps[0]).length * 0.5
+            area2 += abs((uvs[1] - uvs[0]).cross(uvs[2] - uvs[0]).z) * 0.5
+    finally:
+        if bpy.context.object is tmp and tmp.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        bpy.data.objects.remove(tmp)
+        bpy.data.meshes.remove(me)
+        for o in prev_selected:
+            if o.name in view_layer.objects:
+                o.select_set(True)
+        view_layer.objects.active = prev_active
+
+    if area2 <= 0.0:
+        raise WireError("Unwrapping failed: the region could not be flattened")
+    scale = math.sqrt(area3 / area2)
+
+    # Orient the sheet: the world axis projected onto the surface should run
+    # along +U on average (axis-averaged with angle doubling, since the
+    # patterns are symmetric under a half turn).
+    acc_x = acc_y = 0.0
+    for uvs, ps in zip(tris_uv, tris_pos):
+        n = (ps[1] - ps[0]).cross(ps[2] - ps[0])
+        a = n.length
+        if a < 1e-20:
+            continue
+        n /= a
+        t = align_axis - n * align_axis.dot(n)
+        if t.length_squared < 1e-12:
+            continue
+        c = (ps[0] + ps[1] + ps[2]) / 3.0
+        q0 = barycentric_transform(c, *ps, *uvs)
+        q1 = barycentric_transform(c + t * 1e-3, *ps, *uvs)
+        d = q1 - q0
+        if d.length_squared < 1e-30:
+            continue
+        ang = math.atan2(d.y, d.x)
+        w = a * t.length_squared
+        acc_x += w * math.cos(2 * ang)
+        acc_y += w * math.sin(2 * ang)
+    base_angle = 0.5 * math.atan2(acc_y, acc_x) if (acc_x or acc_y) else 0.0
+    rot = rotation - base_angle
+    cr, sr = math.cos(rot) * scale, math.sin(rot) * scale
+
+    def xf(p):
+        return Vector((p.x * cr - p.y * sr, p.x * sr + p.y * cr, 0.0))
+
+    tris_uv = [tuple(xf(p) for p in t) for t in tris_uv]
+    boundary = []
+    for chain, cyclic in border_loops:
+        pts = []
+        for vi in chain:
+            q = xf(Vector((*vert_uv[vi], 0.0)))
+            pts.append((q.x, q.y))
+        boundary.append((pts, cyclic))
+    return FlatSheet(tris_uv, tris_pos, tris_nrm, boundary, tris_w)
+
+
+def _chain_edges(edges):
+    """Order (a, b) vertex-index edges into chains. Returns [(chain, cyclic)]."""
+    adj = {}
+    for a, b in edges:
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+    used = set()
+    chains = []
+
+    def key(a, b):
+        return (a, b) if a < b else (b, a)
+
+    # Start open chains at their ends first, then the remaining cycles.
+    starts = [v for v, n in adj.items() if len(n) == 1] + list(adj)
+    for start in starts:
+        for nxt in adj[start]:
+            if key(start, nxt) in used:
+                continue
+            chain = [start]
+            prev, cur = start, nxt
+            used.add(key(prev, cur))
+            cyclic = False
+            while True:
+                if cur == start:
+                    cyclic = True
+                    break
+                chain.append(cur)
+                step = None
+                for cand in adj[cur]:
+                    if key(cur, cand) not in used:
+                        step = cand
+                        break
+                if step is None:
+                    break
+                used.add(key(cur, step))
+                prev, cur = cur, step
+            chains.append((chain, cyclic))
+    return chains
+
+
+# ---------------------------------------------------------------------------
+# 3. Lattice (flat, quad-only)
+# ---------------------------------------------------------------------------
+
+PATTERNS = (
+    ("DIAMOND", "Diamond (expanded metal)",
+     "Diamond cells; width and height are the two diagonals"),
+    ("SQUARE", "Square grid", "Rectangular cells; width and height are the cell sides"),
+    ("PLAIN_WEAVE", "Plain weave", "Round wires, each going over one and under one"),
+    ("TWILL_WEAVE", "Twill weave", "Over two, under two, shifted one wire per row (diagonal look)"),
+    ("LOCK_CRIMP", "Lock crimp", "Straight wires with sharp locking crimps at every crossing"),
+    ("INTER_CRIMP", "Inter-crimp", "Plain weave with an extra crimp between crossings"),
+    ("PLAIN_DUTCH", "Plain dutch", "Thick straight warp wires, thin weft wires packed tight around them"),
+    ("TWILL_DUTCH", "Twill dutch", "Dutch weave with a twill (over two, under two) weft"),
+    ("STRANDED", "Stranded", "Plain weave of flat bundles of parallel wires"),
+)
+
+WOVEN_PATTERNS = {"PLAIN_WEAVE", "TWILL_WEAVE", "LOCK_CRIMP", "INTER_CRIMP",
+                  "PLAIN_DUTCH", "TWILL_DUTCH", "STRANDED"}
+
+
+def is_woven(pattern):
+    return pattern in WOVEN_PATTERNS
+
+
+def pattern_vectors(pattern, width, height):
+    """The two lattice vectors spanning one cell."""
+    if pattern == "SQUARE":
+        return Vector((width, 0.0)), Vector((0.0, height))
+    return Vector((width / 2, height / 2)), Vector((width / 2, -height / 2))
+
+
+def _angle(n0, n1):
+    return math.acos(min(1.0, max(-1.0, n0.dot(n1))))
+
+
+class Detail:
+    """How many segments a rib (or a wire between two crossings) gets.
+
+    FIXED: always `segments`.
+    AUTO: from how much the surface bends under the span: one more segment
+          per `angle` of bend, between `seg_min` and `seg_max`.
+    WEIGHT: from a painted vertex group: weight 0 gives `seg_min`, weight 1
+          gives `seg_max`.
+    """
+
+    def __init__(self, sheet, mode="FIXED", segments=3, seg_min=1, seg_max=4,
+                 angle=math.radians(10.0)):
+        self.sheet = sheet
+        self.mode = mode
+        self.fixed = max(1, int(segments))
+        self.lo, self.hi = sorted((max(1, int(seg_min)), max(1, int(seg_max))))
+        self.angle = max(float(angle), 1e-3)
+        self._normals = {}
+        self.spans = 0
+        self.raised = 0
+
+    @property
+    def max_segments(self):
+        return self.fixed if self.mode == "FIXED" else self.hi
+
+    def _normal(self, p):
+        n = self._normals.get(p)
+        if n is None:
+            n = self.sheet.to_surface(*p)[1]
+            self._normals[p] = n
+        return n
+
+    def summary(self):
+        """Short text on what the detail did, for the report and the panel."""
+        if self.mode == "FIXED" or not self.spans:
+            return f"{self.fixed} segments"
+        pct = 100.0 * self.raised / self.spans
+        return f"{self.lo}-{self.hi} segments, {pct:.0f}% above {self.lo}"
+
+    def __call__(self, p0, p1):
+        """Segment count for the flat span from p0 to p1."""
+        n = self._count(p0, p1)
+        self.spans += 1
+        if n > self.lo:
+            self.raised += 1
+        return n
+
+    def _count(self, p0, p1):
+        if self.mode == "FIXED":
+            return self.fixed
+        pm = ((p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5)
+        if self.mode == "WEIGHT":
+            w = max(self.sheet.weight(*p) for p in (p0, pm, p1))
+            return int(round(self.lo + (self.hi - self.lo) * w))
+        n0, nm, n1 = (self._normal(p) for p in (p0, pm, p1))
+        bend = _angle(n0, nm) + _angle(nm, n1)
+        return min(self.hi, max(self.lo, math.ceil(bend / self.angle - 1e-9)))
+
+
+def inside_tolerance(sheet, rib_width):
+    """Tolerance for FlatSheet.inside. The BVH stores single-precision floats,
+    so a point inside a triangle can report a tiny non-zero distance that grows
+    with the sheet's size; a too-strict tolerance dropped interior cells and
+    left holes in the pattern."""
+    u0, v0, u1, v1 = sheet.bounds
+    return max(1e-3 * rib_width, 1e-6 * max(u1 - u0, v1 - v0))
+
+
+def lattice_repeat(pattern, width, height, rotation=0.0):
+    """Shortest lattice vector along +U (its length), or None when the
+    rotated lattice has none: the pattern's repeat length around a ring."""
+    a, b = _rotated_vectors(pattern, width, height, rotation)
+    best = None
+    for i in range(-8, 9):
+        for j in range(-8, 9):
+            if i == 0 and j == 0:
+                continue
+            w = a * i + b * j
+            if w.x > 0.0 and abs(w.y) < 1e-6 * max(width, height) * 8:
+                if best is None or w.x < best:
+                    best = w.x
+    return best
+
+
+def _rotated_vectors(pattern, width, height, rotation):
+    a, b = pattern_vectors(pattern, width, height)
+    if rotation:
+        c, s_ = math.cos(rotation), math.sin(rotation)
+        a = Vector((a.x * c - a.y * s_, a.x * s_ + a.y * c))
+        b = Vector((b.x * c - b.y * s_, b.x * s_ + b.y * c))
+    return a, b
+
+
+def build_lattice(sheet, pattern, width, height, rib_width, segments,
+                  offset=(0.0, 0.0), max_faces=DEFAULT_FACE_LIMIT, detail=None,
+                  rotation=0.0, period=None):
+    """Return (flat_verts, quads, corner_flat) of the quad-only pattern
+    covering the sheet. corner_flat holds every quad's corners in flat space
+    (they differ from flat_verts across the seam of a periodic sheet).
+
+    The lattice is made of nodes (one quad where ribs meet) and ribs (a strip
+    one quad wide between two nodes). A rib only shares its two end edges with
+    the nodes, so every rib can have its own number of segments along its
+    length (from `detail`, or `segments`) without T-junctions.
+
+    Cells touching the sheet are kept. Corners that fall outside are moved
+    onto the sheet's border, so every rib ends flush with the edge instead of
+    sticking out past it.
+
+    With `period` (a PeriodicSheet's period), the lattice repeats every
+    `period` along U: nodes one period apart are the same node, so the
+    pattern closes on itself around a ring.
+    """
+    a, b = _rotated_vectors(pattern, width, height, rotation)
+    det = a.x * b.y - a.y * b.x
+    area = abs(det)
+    ws = rib_width * b.length / area
+    wt = rib_width * a.length / area
+    if ws >= 1.0 or wt >= 1.0:
+        raise WireError("Rib width is too large for the cell size")
+    segments = max(1, int(segments))
+    ou, ov = offset
+    hs, ht = ws / 2, wt / 2
+
+    def to_st(u, v):
+        u, v = u - ou, v - ov
+        return (u * b.y - v * b.x) / det, (a.x * v - a.y * u) / det
+
+    def uv_of(s, t):
+        return a.x * s + b.x * t + ou, a.y * s + b.y * t + ov
+
+    if period:
+        s0, t0 = to_st(ou, ov)
+        s1, t1 = to_st(ou + period, ov)
+        dk, dm = round(s1 - s0), round(t1 - t0)
+        if abs(s1 - s0 - dk) > 1e-4 or abs(t1 - t0 - dm) > 1e-4:
+            raise WireError("Internal error: the ring length is not a whole number of cells")
+
+        def shift_of(k, m):
+            return math.floor(uv_of(k, m)[0] / period + 1e-9)
+    else:
+        dk = dm = 0
+
+        def shift_of(k, m):
+            return 0
+
+    def canon(k, m):
+        j = shift_of(k, m)
+        return (k - j * dk, m - j * dm), j
+
+    u0, v0, u1, v1 = sheet.bounds
+    corners = [to_st(u, v) for u in (u0, u1) for v in (v0, v1)]
+    smin = math.floor(min(c[0] for c in corners)) - 1
+    smax = math.ceil(max(c[0] for c in corners)) + 1
+    tmin = math.floor(min(c[1] for c in corners)) - 1
+    tmax = math.ceil(max(c[1] for c in corners)) + 1
+
+    sheet_area = sum(abs((t[1] - t[0]).cross(t[2] - t[0]).z) * 0.5 for t in sheet.tris_uv)
+    # Top and bottom of every lattice quad, plus side walls.
+    estimate = int(sheet_area / area * (2 * segments + 1) * 2.6)
+    if estimate > max_faces:
+        raise TooDense(estimate, max_faces)
+
+    tol = inside_tolerance(sheet, rib_width)
+    # Anything farther than this from a node centre belongs to no rib of it.
+    reach = max(a.length, b.length) + rib_width
+
+    st = {}           # vertex key -> lattice (s, t), in the first period
+    inside_cache = {}
+
+    def is_in(key):
+        r = inside_cache.get(key)
+        if r is None:
+            r = sheet.inside(*uv_of(*st[key]), tol)
+            inside_cache[key] = r
+        return r
+
+    def node_corner(k, m, ds, dt):
+        """(key, raw lattice coords) of one corner of node (k, m)."""
+        raw = (k + (hs if ds else -hs), m + (ht if dt else -ht))
+        (kc, mc), j = canon(k, m)
+        key = ("n", kc, mc, ds, dt)
+        if key not in st:
+            st[key] = (raw[0] - j * dk, raw[1] - j * dm)
+        return key, raw
+
+    def node_quad(k, m):
+        return [node_corner(k, m, 0, 0), node_corner(k, m, 1, 0),
+                node_corner(k, m, 1, 1), node_corner(k, m, 0, 1)]
+
+    kept = []
+    kept_nodes = set()
+    near = set()
+    for k in range(smin, smax + 1):
+        for m in range(tmin, tmax + 1):
+            if shift_of(k, m) != 0:
+                continue  # another period's copy of a node handled here
+            c0 = uv_of(k, m)
+            if not sheet.inside(*c0, reach):
+                continue
+            near.add((k, m))
+            for axis in (0, 1):
+                k1, m1 = (k + 1, m) if axis == 0 else (k, m + 1)
+                n = segments if detail is None else max(1, int(detail(c0, uv_of(k1, m1))))
+                rails = []
+                for side in (0, 1):
+                    rail = []
+                    for i in range(n + 1):
+                        if i == 0:
+                            corner = (node_corner(k, m, 1, side) if axis == 0
+                                      else node_corner(k, m, side, 1))
+                        elif i == n:
+                            corner = (node_corner(k1, m1, 0, side) if axis == 0
+                                      else node_corner(k1, m1, side, 0))
+                        else:
+                            key = ("r", axis, k, m, i, side)
+                            f = i / n
+                            if axis == 0:
+                                raw = (k + hs + (1.0 - ws) * f, m + (ht if side else -ht))
+                            else:
+                                raw = (k + (hs if side else -hs), m + ht + (1.0 - wt) * f)
+                            st[key] = raw
+                            corner = (key, raw)
+                        rail.append(corner)
+                    rails.append(rail)
+                r0, r1 = rails
+                for i in range(n):
+                    q = [r0[i], r0[i + 1], r1[i + 1], r1[i]]
+                    if any(is_in(c[0]) for c in q):
+                        kept.append(q)
+                        # Never let two ribs touch only at a corner: keep the
+                        # node at the end of every kept rib piece.
+                        if i == 0:
+                            kept_nodes.add((k, m))
+                        if i == n - 1:
+                            kept_nodes.add(canon(k1, m1)[0])
+    for (k, m) in near:
+        q = node_quad(k, m)
+        if (k, m) in kept_nodes or any(is_in(c[0]) for c in q):
+            kept.append(q)
+    for (k, m) in kept_nodes - near:
+        kept.append(node_quad(k, m))
+    if not kept:
+        raise WireError("The pattern cells are larger than the surface")
+
+    # Final flat position of every lattice point used: inside points stay,
+    # outside points snap to the nearest point of the border.
+    pos = {}
+
+    def position(key):
+        p = pos.get(key)
+        if p is None:
+            p = uv_of(*st[key])
+            if not is_in(key):
+                p, _ = sheet.nearest(*p)
+            pos[key] = p
+        return p
+
+    def corner_flat(key, raw):
+        # The canonical position, moved to where this quad sees the corner.
+        p = position(key)
+        cu, cv = uv_of(*st[key])
+        ru, rv = uv_of(*raw)
+        return (p[0] + ru - cu, p[1] + rv - cv)
+
+    def quad_area(ps):
+        return 0.5 * abs(sum(ps[k][0] * ps[(k + 1) % 4][1] - ps[(k + 1) % 4][0] * ps[k][1]
+                             for k in range(4)))
+
+    index = {}
+    verts = []
+    quads = []
+    corners_out = []
+    for q in kept:
+        ps = [corner_flat(*c) for c in q]
+        full = quad_area([uv_of(*c[1]) for c in q])
+        if full <= 0.0 or quad_area(ps) < 0.15 * full:
+            continue  # cell almost entirely outside: drop the sliver
+        if any(math.dist(ps[k], ps[(k + 1) % 4]) < tol for k in range(4)):
+            continue
+        ids = []
+        for (key, _raw) in q:
+            n = index.get(key)
+            if n is None:
+                n = len(verts)
+                index[key] = n
+                verts.append(position(key))
+            ids.append(n)
+        if len(set(ids)) < 4:
+            continue  # a cell meeting itself around a very short ring
+        quads.append(tuple(ids))
+        corners_out.append(ps)
+    if not quads:
+        raise WireError("The pattern cells are larger than the surface")
+    _split_corner_contacts(verts, quads)
+    return verts, quads, corners_out
+
+
+def _split_corner_contacts(verts, quads):
+    """Where cells touch only at a corner (after border clean-up), give each
+    touching piece its own copy of that vertex, so the extruded solid stays
+    manifold. Edits `verts` and `quads` in place."""
+    vert_faces = {}
+    for fi, q in enumerate(quads):
+        for v in q:
+            vert_faces.setdefault(v, []).append(fi)
+    for v, faces in vert_faces.items():
+        if len(faces) < 2:
+            continue
+        # Group the faces around v that share an edge through v.
+        groups = []
+        remaining = set(faces)
+        while remaining:
+            seed = remaining.pop()
+            group, stack = {seed}, [seed]
+            while stack:
+                f = stack.pop()
+                q = quads[f]
+                k = q.index(v)
+                nbrs = {q[k - 1], q[(k + 1) % 4]}
+                for g in list(remaining):
+                    qg = quads[g]
+                    kg = qg.index(v)
+                    if nbrs & {qg[kg - 1], qg[(kg + 1) % 4]}:
+                        remaining.discard(g)
+                        group.add(g)
+                        stack.append(g)
+            groups.append(group)
+        for group in groups[1:]:
+            nv = len(verts)
+            verts.append(verts[v])
+            for f in group:
+                quads[f] = tuple(nv if x == v else x for x in quads[f])
+
+
+def build_band(sheet, width, step):
+    """A quad strip of `width` running inward along the sheet's open border."""
+    verts, quads = [], []
+    for pts, cyclic in sheet.boundary:
+        pts = _resample_2d(pts, cyclic, step)
+        n = len(pts)
+        if n < 3:
+            continue
+        pts = _smooth_2d(pts, cyclic, 2)
+        normals = []
+        for i in range(n):
+            if cyclic:
+                p0, p1 = pts[i - 1], pts[(i + 1) % n]
+            else:
+                p0, p1 = pts[max(i - 1, 0)], pts[min(i + 1, n - 1)]
+            tx, ty = p1[0] - p0[0], p1[1] - p0[1]
+            ln = math.hypot(tx, ty) or 1.0
+            normals.append((-ty / ln, tx / ln))
+        votes = 0
+        probe = width * 0.25
+        for p, nn in zip(pts, normals):
+            inside = sheet.inside(p[0] + nn[0] * probe, p[1] + nn[1] * probe, probe * 1e-3)
+            votes += 1 if inside else -1
+        sign = 1.0 if votes >= 0 else -1.0
+        base = len(verts)
+        for p, nn in zip(pts, normals):
+            verts.append(p)
+            verts.append((p[0] + sign * nn[0] * width, p[1] + sign * nn[1] * width))
+        count = n if cyclic else n - 1
+        for i in range(count):
+            i2 = (i + 1) % n
+            quads.append((base + 2 * i, base + 2 * i2, base + 2 * i2 + 1, base + 2 * i + 1))
+    if not quads:
+        return None, None
+    return verts, quads
+
+
+def _resample_2d(pts, cyclic, step):
+    seq = list(pts) + ([pts[0]] if cyclic else [])
+    lengths = [math.dist(seq[i], seq[i + 1]) for i in range(len(seq) - 1)]
+    total = sum(lengths)
+    if total <= 0.0:
+        return list(pts)
+    count = max(3, int(round(total / step)))
+    out = []
+    targets = [total * k / count for k in range(count + (0 if cyclic else 1))]
+    acc, seg = 0.0, 0
+    for t in targets:
+        while seg < len(lengths) - 1 and acc + lengths[seg] < t:
+            acc += lengths[seg]
+            seg += 1
+        f = 0.0 if lengths[seg] == 0 else (t - acc) / lengths[seg]
+        f = min(max(f, 0.0), 1.0)
+        p, q = seq[seg], seq[seg + 1]
+        out.append((p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f))
+    return out
+
+
+def _smooth_2d(pts, cyclic, iterations):
+    n = len(pts)
+    for _ in range(iterations):
+        new = []
+        for i in range(n):
+            if not cyclic and (i == 0 or i == n - 1):
+                new.append(pts[i])
+                continue
+            a, b, c = pts[i - 1], pts[i], pts[(i + 1) % n]
+            new.append(((a[0] + 2 * b[0] + c[0]) / 4, (a[1] + 2 * b[1] + c[1]) / 4))
+        pts = new
+    return pts
+
+
+# ---------------------------------------------------------------------------
+# 4. Wrap and extrude
+# ---------------------------------------------------------------------------
+
+def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
+                      name="Wire Mesh", corner_flat=None):
+    """Map flat vertices onto the surface and extrude them to a closed solid.
+
+    `offset` is the distance of the bottom face from the surface along the
+    normal (use -depth/2 to centre the ribs on the surface). `corner_flat`
+    gives each quad's corners in flat space when they differ from
+    `flat_verts` (across the seam of a periodic sheet).
+    """
+    if corner_flat is None:
+        corner_flat = [[flat_verts[x] for x in q] for q in quads]
+    # Give every quad the same (counter-clockwise) winding in flat space.
+    oriented, oriented_flat = [], []
+    for q, ps in zip(quads, corner_flat):
+        area2 = sum(ps[k][0] * ps[(k + 1) % 4][1] - ps[(k + 1) % 4][0] * ps[k][1]
+                    for k in range(4))
+        if area2 >= 0.0:
+            oriented.append(q)
+            oriented_flat.append(list(ps))
+        else:
+            oriented.append(tuple(reversed(q)))
+            oriented_flat.append(list(reversed(ps)))
+    quads = oriented
+
+    bottom, top = [], []
+    for (u, v) in flat_verts:
+        p, n = sheet.to_surface(u, v)
+        bottom.append(p + n * offset)
+        top.append(p + n * (offset + depth))
+    nv = len(flat_verts)
+    verts = bottom + top
+
+    # Boundary edges of the flat quad mesh get side walls.
+    edge_count = {}
+    for q in quads:
+        for k in range(4):
+            a, b = q[k], q[(k + 1) % 4]
+            key = (a, b) if a < b else (b, a)
+            edge_count[key] = edge_count.get(key, 0) + 1
+
+    faces, face_uv = [], []
+    for q, ps in zip(quads, oriented_flat):
+        faces.append(tuple(nv + x for x in q))                     # top
+        face_uv.append(list(ps))
+        faces.append(tuple(reversed(q)))                            # bottom
+        face_uv.append(list(reversed(ps)))
+        for k in range(4):
+            a, b = q[k], q[(k + 1) % 4]
+            key = (a, b) if a < b else (b, a)
+            if edge_count[key] == 1:
+                faces.append((a, b, nv + b, nv + a))               # side
+                ua, ub = ps[k], ps[(k + 1) % 4]
+                length = math.hypot(ub[0] - ua[0], ub[1] - ua[1])
+                face_uv.append([(0.0, 0.0), (length, 0.0),
+                                (length, depth), (0.0, depth)])
+
+    # Make the top faces point away from the surface: a vote over a spread
+    # of quads, so one odd quad (on a seam or a fold) can't turn it inside out.
+    votes = 0.0
+    step = max(1, len(quads) // 400)
+    for q in quads[::step]:
+        p0, p1, p2 = (top[q[0]], top[q[1]], top[q[2]])
+        _, n_ref = sheet.to_surface(*flat_verts[q[0]])
+        votes += 1.0 if (p1 - p0).cross(p2 - p0).dot(n_ref) >= 0.0 else -1.0
+    if votes < 0.0:
+        faces = [tuple(reversed(f)) for f in faces]
+        face_uv = [list(reversed(f)) for f in face_uv]
+
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([tuple(v) for v in verts], [], faces)
+    uv = me.uv_layers.new(name="UVMap")
+    flat_uv = [c / uv_scale for f in face_uv for p in f for c in p]
+    uv.data.foreach_set("uv", flat_uv)
+    fix_uv_mirroring(me)
+    me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+    me.set_sharp_from_angle(angle=math.radians(40.0))
+    me.validate(clean_customdata=False)
+    me.update()
+    return me
+
+
+def fix_uv_mirroring(me):
+    """Make every face's UVs read the right way round from the outside.
+
+    A face is mirrored when its UV winding runs against its 3D winding (text
+    in a texture would read backwards). Those faces get their U flipped,
+    which keeps the real-size scale. Returns the number of faces fixed.
+    """
+    import numpy as np
+
+    uv_layer = me.uv_layers.active
+    if uv_layer is None or not me.polygons:
+        return 0
+    n_loops = len(me.loops)
+    co = np.empty(len(me.vertices) * 3, dtype=np.float64)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    lv = np.empty(n_loops, dtype=np.int64)
+    me.loops.foreach_get("vertex_index", lv)
+    uv = np.empty(n_loops * 2, dtype=np.float64)
+    uv_layer.data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2)
+    start = np.empty(len(me.polygons), dtype=np.int64)
+    me.polygons.foreach_get("loop_start", start)
+    total = np.empty(len(me.polygons), dtype=np.int64)
+    me.polygons.foreach_get("loop_total", total)
+
+    # Area-weighted UV winding over the face's fan (works for any n-gon).
+    det = np.zeros(len(start))
+    for k in range(1, int(total.max()) - 1):
+        ok = total > k + 1
+        i0, i1, i2 = start[ok], start[ok] + k, start[ok] + k + 1
+        d1, d2 = uv[i1] - uv[i0], uv[i2] - uv[i0]
+        det[ok] += d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+    bad = np.nonzero(det < 0.0)[0]
+    if len(bad) == 0:
+        return 0
+    loops = np.concatenate([np.arange(start[f], start[f] + total[f]) for f in bad])
+    uv[loops, 0] *= -1.0
+    uv_layer.data.foreach_set("uv", uv.ravel())
+    return len(bad)
+
+
+# ---------------------------------------------------------------------------
+# 5. Frame
+# ---------------------------------------------------------------------------
+
+def boundary_loops(bm):
+    """Ordered world-space point loops along the region's open boundary."""
+    edges = {e for e in bm.edges if e.is_boundary}
+    loops = []
+    while edges:
+        e = edges.pop()
+        v_start, v = e.verts
+        chain = [v_start.co.copy(), v.co.copy()]
+        cyclic = False
+        while True:
+            nxt = None
+            for e2 in v.link_edges:
+                if e2 in edges:
+                    nxt = e2
+                    break
+            if nxt is None:
+                break
+            edges.discard(nxt)
+            v = nxt.other_vert(v)
+            if v is v_start:
+                cyclic = True
+                break
+            chain.append(v.co.copy())
+        loops.append((chain, cyclic))
+    return loops
+
+
+def _smooth_loop(pts, cyclic, iterations=4):
+    n = len(pts)
+    for _ in range(iterations):
+        new = []
+        for i in range(n):
+            if not cyclic and (i == 0 or i == n - 1):
+                new.append(pts[i])
+                continue
+            new.append((pts[i - 1] + pts[i] * 2.0 + pts[(i + 1) % n]) / 4.0)
+        pts = new
+    return pts
+
+
+def build_frame(bm, radius, sides=8, name="Wire Frame", min_points=6):
+    """A quad-only round tube along every open boundary loop of the region."""
+    loops = [l for l in boundary_loops(bm) if len(l[0]) >= min_points]
+    if not loops:
+        return None
+    cu = bpy.data.curves.new(name, "CURVE")
+    cu.dimensions = "3D"
+    cu.twist_mode = "MINIMUM"
+    cu.bevel_mode = "ROUND"
+    cu.bevel_depth = radius
+    cu.bevel_resolution = max(0, sides // 2 - 2)
+    cu.use_fill_caps = False
+    for pts, cyclic in loops:
+        pts = _smooth_loop(pts, cyclic)
+        sp = cu.splines.new("POLY")
+        sp.points.add(len(pts) - 1)
+        for p, co in zip(sp.points, pts):
+            p.co = (co.x, co.y, co.z, 1.0)
+        sp.use_cyclic_u = cyclic
+    ob = bpy.data.objects.new(name, cu)
+    bpy.context.scene.collection.objects.link(ob)
+    try:
+        dg = bpy.context.evaluated_depsgraph_get()
+        dg.update()
+        me = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
+    finally:
+        bpy.data.objects.remove(ob)
+        bpy.data.curves.remove(cu)
+    me.name = name
+    fix_uv_mirroring(me)
+    me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+    me.update()
+    return me
+
+
+# ---------------------------------------------------------------------------
+# Top level
+# ---------------------------------------------------------------------------
+
+def units_per_mm(obj, mode="AUTO", scene=None):
+    """Blender units per millimetre for `obj`, and a short label.
+
+    SCENE trusts the scene's unit scale (1 unit = 1 m by default). MM means
+    the object was modelled or imported with 1 unit per millimetre. AUTO uses
+    the scene scale unless that would make the object larger than 20 m, which
+    almost always means a millimetre import (common with CAD and STEP files).
+    """
+    scene = scene or bpy.context.scene
+    scale_length = scene.unit_settings.scale_length or 1.0
+    scene_upm = 0.001 / scale_length
+    if mode == "MM":
+        return 1.0, "1 unit = 1 mm"
+    if mode == "SCENE":
+        return scene_upm, "scene units"
+    corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    size = max((max(c[i] for c in corners) - min(c[i] for c in corners)) for i in range(3))
+    size_m = size * scale_length
+    if size_m > 20.0:
+        return 1.0, "detected 1 unit = 1 mm"
+    if size_m < 0.002 and size >= 0.01:
+        # The scene says mm, but the object is clearly modelled in metres.
+        return 0.001, "detected 1 unit = 1 m"
+    return scene_upm, "scene units"
+
+
+class _Scaled:
+    """The settings with every millimetre value converted to Blender units,
+    and the pattern scale applied to the pattern sizes."""
+
+    MM_FIELDS = ("seam_gap", "cell_width", "cell_height", "rib_width", "rib_depth",
+                 "surface_gap", "frame_radius", "merge_distance", "band_width",
+                 "band_thickness", "trim_distance", "offset_x", "offset_y",
+                 "weft_diameter")
+    SCALED_FIELDS = ("cell_width", "cell_height", "rib_width", "weft_diameter")
+
+    def __init__(self, settings, upm):
+        self._s = settings
+        self._upm = upm
+
+    def __getattr__(self, name):
+        value = getattr(self._s, name)
+        if name in self.MM_FIELDS:
+            value = value * self._upm
+            if name in self.SCALED_FIELDS:
+                value *= getattr(self._s, "pattern_scale", 100.0) / 100.0
+        return value
+
+
+def object_size_mm(obj, mode="AUTO"):
+    """World bounding-box size of `obj` in millimetres, and the units label."""
+    upm, label = units_per_mm(obj, mode)
+    corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    dims = [(max(c[i] for c in corners) - min(c[i] for c in corners)) / upm for i in range(3)]
+    return dims, label
+
+
+class Result:
+    """Meshes built by `generate`, plus statistics."""
+
+    def __init__(self):
+        self.wire_mesh = None
+        self.edge_mesh = None
+        self.faces = 0
+        self.non_quads = 0
+        self.seconds = 0.0
+        self.units_label = ""
+        self.detail_info = ""
+        self.notes = []
+
+
+def generate(obj, settings):
+    """Run the whole pipeline for `obj` and return a `Result` with new meshes.
+
+    `settings` is any object with the WireMeshSettings attributes; sizes are
+    in millimetres. Objects are created or updated by the caller.
+    """
+    t0 = time.perf_counter()
+    if obj is None or obj.type != "MESH":
+        raise WireError("Select a mesh object")
+    upm, units_label = units_per_mm(obj, getattr(settings, "units", "AUTO"))
+    s = _Scaled(settings, upm)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    trim = s.trim_distance if s.trim_top else None
+    detail_mode = getattr(s, "detail_mode", "FIXED")
+    weight_group = None
+    if detail_mode == "WEIGHT":
+        weight_group = s.detail_group.strip()
+        if not weight_group:
+            raise WireError("Pick the vertex group that holds the painted detail")
+    res = Result()
+    bm = extract_region(obj, depsgraph, s.region_mode, s.material_name,
+                        s.side_mode, s.merge_distance, trim, weight_group, res.notes,
+                        getattr(s, "trim_axis", "AUTO"), getattr(s, "seam_gap", 0.0))
+    max_faces = int(getattr(s, "face_limit", DEFAULT_FACE_LIMIT / 1e6) * 1e6)
+    from . import wrap  # imported here: wrap imports from core
+    woven = is_woven(s.pattern)
+    detail = Detail(None, detail_mode, s.segments,
+                    getattr(s, "segments_min", 1), getattr(s, "segments_max", 4),
+                    getattr(s, "detail_angle", math.radians(10.0)))
+    wires, edges = [], []
+    try:
+        up = trim_up_axis(bm, obj, getattr(s, "trim_axis", "AUTO"))
+        wrap_on = getattr(s, "wrap_mode", "AUTO") == "AUTO"
+        repeat, why_not = _wrap_repeat(s, woven)
+        if wrap_on and repeat is None:
+            wrap_on = False
+        parts = wrap.split_parts(bm, up, wrap_on)
+        if why_not and any(kind == "RING" for kind, _ in parts):
+            res.notes.append(why_not)
+        total_area = sum(f.calc_area() for f in bm.faces) or 1.0
+        for kind, faces in parts:
+            part = wrap.sub_bmesh(bm, faces)
+            try:
+                share = sum(f.calc_area() for f in part.faces) / total_area
+                limit = max(1000, int(max_faces * share * 1.5))
+                sheet, lattice_rot, notes = _part_sheet(wrap, part, kind, s, up, repeat)
+                res.notes.extend(n for n in notes if n not in res.notes)
+                detail.sheet = sheet
+                detail._normals = {}
+                try:
+                    wire = _build_part(sheet, s, detail, woven, lattice_rot,
+                                       f"{obj.name} Wire", limit)
+                except TooDense as exc:
+                    # Report for the whole object against the user's limit.
+                    raise TooDense(int(exc.estimate / max(share, 1e-6)), max_faces) from None
+                if wire is not None:
+                    wires.append(wire)
+                edge = _build_edge(sheet, part, s, f"{obj.name} Edge")
+                if edge is not None:
+                    edges.append(edge)
+            finally:
+                part.free()
+        if not wires:
+            raise WireError("No pattern fits on the surface. Use a smaller cell size.")
+        if sum(len(w.polygons) for w in wires) > max_faces:
+            raise TooDense(sum(len(w.polygons) for w in wires), max_faces)
+        res.wire_mesh = _join_meshes(wires, f"{obj.name} Wire")
+        res.edge_mesh = _join_meshes(edges, f"{obj.name} Edge") if edges else None
+    except TooDense as exc:
+        for m in wires + edges:
+            if m.name in bpy.data.meshes:
+                bpy.data.meshes.remove(m)
+        raise WireError(_too_dense_message(exc, getattr(settings, "pattern_scale", 100.0))) from None
+    except BaseException:
+        for m in wires + edges:
+            if m.name in bpy.data.meshes:
+                bpy.data.meshes.remove(m)
+        raise
+    finally:
+        bm.free()
+    res.faces = len(res.wire_mesh.polygons)
+    res.non_quads = sum(1 for p in res.wire_mesh.polygons if p.loop_total != 4)
+    res.seconds = time.perf_counter() - t0
+    res.units_label = units_label
+    res.detail_info = detail.summary()
+    return res
+
+
+def _wrap_repeat(s, woven):
+    """(repeat length around a ring, note) for the pattern; repeat is None
+    when the pattern can't be wrapped around and a flat sheet is used."""
+    if woven:
+        from . import weave
+        order = weave.SPECS[s.pattern]["order"]
+        if s.pattern_rotation:
+            return None, ("Basket Wrap is off because woven patterns can't be rotated "
+                          "around a ring. Set Rotation to 0 to use it.")
+        return s.cell_width * (4 if order == "TWILL" else 2), ""
+    rep = lattice_repeat(s.pattern, s.cell_width, s.cell_height, s.pattern_rotation)
+    if rep is None:
+        return None, ("Basket Wrap is off because this Rotation doesn't repeat around a "
+                      "ring. Use 0 or 90 degrees to use it.")
+    return rep, ""
+
+
+def _part_sheet(wrap, part, kind, s, up, repeat):
+    """(sheet, rotation left for the lattice, notes) for one part."""
+    if kind == "PLANE":
+        sheet = flatten(part, s.unwrap_iterations, rotation=s.pattern_rotation)
+        return wrap.anchor_sheet(sheet, part, up, s.pattern_rotation), 0.0, []
+    if kind == "RING" and repeat is not None:
+        sheet, notes = wrap.ring_sheet(part, up, repeat)
+        return sheet, s.pattern_rotation, notes
+    return flatten(part, s.unwrap_iterations, rotation=s.pattern_rotation), 0.0, []
+
+
+def _build_part(sheet, s, detail, woven, rotation, name, max_faces):
+    period = getattr(sheet, "period", None)
+    if woven:
+        from . import weave  # imported here: weave imports from core
+        return weave.build_weave(
+            sheet, s.pattern, s.cell_width, s.cell_height, s.rib_width,
+            s.weft_diameter, s.strand_count, s.wire_sides, detail,
+            relief=(s.mode == "RELIEF"), gap=s.surface_gap,
+            offset=(s.offset_x, s.offset_y), name=name, max_faces=max_faces,
+            period=period)
+    try:
+        flat_verts, quads, corners = build_lattice(
+            sheet, s.pattern, s.cell_width, s.cell_height, s.rib_width,
+            detail.max_segments, offset=(s.offset_x, s.offset_y), detail=detail,
+            max_faces=max_faces, rotation=rotation, period=period)
+    except WireError as exc:
+        if "larger than the surface" in str(exc):
+            return None  # a part too small for even one cell
+        raise
+    if s.mode == "RELIEF":
+        offset = s.surface_gap
+    else:
+        offset = -s.rib_depth / 2 + s.surface_gap
+    return wrap_and_solidify(sheet, flat_verts, quads, s.rib_depth, offset,
+                             name=name, corner_flat=corners)
+
+
+def _build_edge(sheet, part, s, name):
+    if s.edge_style == "TUBE":
+        return build_frame(part, s.frame_radius, s.frame_sides, name=name)
+    if s.edge_style == "BAND":
+        step = max(s.band_width * 0.5, min(s.cell_width, s.cell_height) / 3.0)
+        bverts, bquads = build_band(sheet, s.band_width, step)
+        if bverts:
+            if s.mode == "RELIEF":
+                boff = s.surface_gap - s.band_thickness * 0.1
+            else:
+                boff = -s.band_thickness / 2 + s.surface_gap
+            return wrap_and_solidify(sheet, bverts, bquads, s.band_thickness, boff,
+                                     name=name)
+    return None
+
+
+def _join_meshes(meshes, name):
+    """One mesh from several, keeping UVs and sharp edges. The inputs are
+    removed."""
+    meshes = [m for m in meshes if m is not None]
+    if not meshes:
+        return None
+    if len(meshes) == 1:
+        meshes[0].name = name
+        return meshes[0]
+    bm = bmesh.new()
+    for m in meshes:
+        bm.from_mesh(m)
+    out = bpy.data.meshes.new(name)
+    bm.to_mesh(out)
+    bm.free()
+    for m in meshes:
+        bpy.data.meshes.remove(m)
+    out.update()
+    return out
+
+
+def _too_dense_message(exc, scale):
+    # Face count grows with 1 / scale squared.
+    need = scale * math.sqrt(exc.estimate / exc.limit) * 1.05
+    need = int(math.ceil(need / 5.0) * 5)
+    return (f"This would make about {exc.estimate / 1e6:.1f} million faces, more than the "
+            f"limit of {exc.limit / 1e6:g} million. Scale is {scale:.0f}%: try {need}% or "
+            f"more, or use larger spacing, fewer wire sides or less detail. "
+            f"The limit can be raised under Advanced.")
