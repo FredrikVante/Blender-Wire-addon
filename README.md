@@ -4,6 +4,8 @@ A Blender extension (Blender 5.0+, macOS and Windows) that wraps expanded metal 
 
 Status: **prototype (0.1.0)**.
 
+![Diamond mesh on the built-in test tub](docs/test_tub.jpg)
+
 ## How it works
 
 1. **Region.** Takes the whole object, the faces of one material, or the selected faces. It welds split CAD vertices. For thick shells it keeps only the outer side, then keeps the largest connected piece.
