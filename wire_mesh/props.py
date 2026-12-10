@@ -126,6 +126,11 @@ class WireMeshSettings(bpy.types.PropertyGroup):
         name="Rib Tilt", default=0.0, min=0.0, max=math.radians(45.0), subtype="ANGLE",
         description="Tilt every strand of a diamond pattern like real expanded metal, "
                     "whose strands are turned so they catch the light. 0 keeps them flat")
+    corner_round: FloatProperty(
+        name="Corner Rounding", default=0.0, min=0.0, max=95.0, subtype="PERCENTAGE",
+        description="Round the corners of every hole, like pressed expanded metal: the ribs "
+                    "flow into each other in smooth curves instead of meeting at sharp angles. "
+                    "Wide corners get a large radius, narrow ones a small one. 0 keeps them sharp")
     bevel_width: FloatProperty(
         name="Bevel", default=0.0, min=0.0, soft_max=0.5, precision=3,
         update=lambda self, context: _bevel_changed(self),
@@ -183,7 +188,7 @@ SETTING_FIELDS = (
     "region_mode", "material_name", "side_mode", "trim_top", "trim_axis", "trim_distance",
     "edge_style", "frame_radius", "frame_sides", "band_width", "band_thickness",
     "units", "unwrap_iterations", "merge_distance", "seam_gap", "hide_source", "preset_name",
-    "face_limit", "bevel_width", "bevel_segments", "rib_tilt",
+    "face_limit", "bevel_width", "bevel_segments", "rib_tilt", "corner_round",
 )
 
 # Settings that don't change the built mesh.

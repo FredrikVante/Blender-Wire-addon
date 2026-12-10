@@ -208,6 +208,7 @@ class WIREMESH_PT_pattern(_Sub, bpy.types.Panel):
             col = layout.column(align=True)
             col.prop(s, "rib_width", text="Rib Width (mm)")
             col.prop(s, "rib_depth", text="Depth (mm)")
+            layout.prop(s, "corner_round")
             if s.pattern == "DIAMOND":
                 layout.prop(s, "rib_tilt")
             col = layout.column(align=True)

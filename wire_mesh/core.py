@@ -930,7 +930,7 @@ def _rotated_vectors(pattern, width, height, rotation):
 
 def build_lattice(sheet, pattern, width, height, rib_width, segments,
                   offset=(0.0, 0.0), max_faces=DEFAULT_FACE_LIMIT, detail=None,
-                  rotation=0.0, period=None):
+                  rotation=0.0, period=None, rounding=0.0):
     """Return (flat_verts, quads, corner_flat) of the quad-only pattern
     covering the sheet. corner_flat holds every quad's corners in flat space
     (they differ from flat_verts across the seam of a periodic sheet).
@@ -947,6 +947,13 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
     With `period` (a PeriodicSheet's period), the lattice repeats every
     `period` along U: nodes one period apart are the same node, so the
     pattern closes on itself around a ring.
+
+    With `rounding` (0 to 1), every hole gets rounded corners: a fillet
+    patch fills each corner between two ribs, tangent to both at `rounding`
+    times half the free rib length from the node. Equal tangent lengths give
+    obtuse corners a large radius and sharp corners a small one, as on
+    pressed expanded metal. The fillet's part of each rib gets its own
+    segments, so the patches join the ribs without T-junctions.
     """
     a, b = _rotated_vectors(pattern, width, height, rotation)
     det = a.x * b.y - a.y * b.x
@@ -958,6 +965,26 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
     segments = max(1, int(segments))
     ou, ov = offset
     hs, ht = ws / 2, wt / 2
+    rounding = min(max(float(rounding), 0.0), 0.95)
+    fp = (2 if segments <= 3 else 3) if rounding > 0.0 else 0  # segments per fillet
+    # Fillet tangent length in lattice units along each rib axis.
+    lf_s = rounding * 0.5 * (1.0 - ws)
+    lf_t = rounding * 0.5 * (1.0 - wt)
+    # Same length in flat units on both ribs, so arcs are true circles.
+    lf_uv = min(lf_s * a.length, lf_t * b.length)
+    lf_s, lf_t = lf_uv / a.length, lf_uv / b.length
+
+    def rail_f(i, n, free, lf):
+        """Distance along a rib (lattice units from the node edge) of rail
+        point i of n + 2 * fp."""
+        if not fp:
+            return free * i / n
+        total = n + 2 * fp
+        if i <= fp:
+            return lf * i / fp
+        if i >= total - fp:
+            return free - lf * (total - i) / fp
+        return lf + (free - 2 * lf) * (i - fp) / n
 
     def to_st(u, v):
         u, v = u - ou, v - ov
@@ -994,7 +1021,7 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
 
     sheet_area = sum(abs((t[1] - t[0]).cross(t[2] - t[0]).z) * 0.5 for t in sheet.tris_uv)
     # Top and bottom of every lattice quad, plus side walls.
-    estimate = int(sheet_area / area * (2 * segments + 1) * 2.6)
+    estimate = int(sheet_area / area * (2 * segments + 1 + 4 * fp + 2 * fp * fp) * 2.6)
     if estimate > max_faces:
         raise TooDense(estimate, max_faces)
 
@@ -1025,9 +1052,76 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
         return [node_corner(k, m, 0, 0), node_corner(k, m, 1, 0),
                 node_corner(k, m, 1, 1), node_corner(k, m, 0, 1)]
 
+    def _fillet_patch(k, m, ds, dt):
+        """Quads filling the hole corner of node (k, m) in quadrant (ds, dt):
+        between the rib along s (towards +s if ds else -s, on side dt) and
+        the rib along t (towards +t if dt else -t, on side ds)."""
+        es = rail_ends.get((k, m, 0, dt, 0) if ds else (k, m, 0, dt, 1))
+        et = rail_ends.get((k, m, 1, ds, 0) if dt else (k, m, 1, ds, 1))
+        if es is None or et is None:
+            return []
+        c_uv = Vector(uv_of(*es[0][1]))
+        t1 = Vector(uv_of(*es[-1][1]))
+        t2 = Vector(uv_of(*et[-1][1]))
+        d1, d2 = (t1 - c_uv).normalized(), (t2 - c_uv).normalized()
+        bis = d1 + d2
+        if bis.length < 1e-9:
+            return []
+        bis.normalize()
+        half = d1.angle(d2) / 2.0
+        centre = c_uv + bis * (lf_uv / math.cos(half))
+        r1, r2 = t1 - centre, t2 - centre
+        sweep = r1.angle_signed(r2)  # the short way, through the corner side
+        base_raw = es[0][1]
+        (kc, mc), j = canon(k, m)
+
+        def arc(x):
+            ang = sweep * x
+            c_, s_ = math.cos(-ang), math.sin(-ang)
+            r = Vector((r1.x * c_ - r1.y * s_, r1.x * s_ + r1.y * c_))
+            return centre + r
+
+        def vert(i, jj, p_uv):
+            key = ("f", kc, mc, ds, dt, i, jj)
+            raw = to_st(*p_uv)
+            if key not in st:
+                st[key] = (raw[0] - j * dk, raw[1] - j * dm)
+            return key, raw
+
+        # Coons patch over corners C (0,0), T1 (fp,0), M (fp,fp), T2 (0,fp).
+        side_a = [Vector(uv_of(*c[1])) for c in es]          # C -> T1
+        side_b = [arc(0.5 * x / fp) for x in range(fp + 1)]  # T1 -> M
+        side_c = [arc(1.0 - 0.5 * x / fp) for x in range(fp + 1)]  # T2 -> M
+        side_d = [Vector(uv_of(*c[1])) for c in et]          # C -> T2
+        grid = {}
+        for i in range(fp + 1):
+            for jj in range(fp + 1):
+                if jj == 0:
+                    grid[i, jj] = es[i]
+                    continue
+                if i == 0:
+                    grid[i, jj] = et[jj]
+                    continue
+                x, y = i / fp, jj / fp
+                p_uv = ((1 - y) * side_a[i] + y * side_c[i]
+                        + (1 - x) * side_d[jj] + x * side_b[jj]
+                        - ((1 - x) * (1 - y) * side_a[0] + x * (1 - y) * side_a[fp]
+                           + x * y * side_b[fp] + (1 - x) * y * side_c[0]))
+                grid[i, jj] = vert(i, jj, p_uv)
+        quads_out = []
+        for i in range(fp):
+            for jj in range(fp):
+                q = [grid[i, jj], grid[i + 1, jj], grid[i + 1, jj + 1], grid[i, jj + 1]]
+                ps = [uv_of(*c[1]) for c in q]
+                area2 = sum(ps[n_][0] * ps[(n_ + 1) % 4][1] - ps[(n_ + 1) % 4][0] * ps[n_][1]
+                            for n_ in range(4))
+                quads_out.append(q if area2 * det > 0 else q[::-1])
+        return quads_out
+
     kept = []
     kept_nodes = set()
     near = set()
+    rail_ends = {}  # (node k, m, axis, side, at end) -> rail points leaving the node
     for k in range(smin, smax + 1):
         for m in range(tmin, tmax + 1):
             if shift_of(k, m) != 0:
@@ -1040,28 +1134,36 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
                 k1, m1 = (k + 1, m) if axis == 0 else (k, m + 1)
                 n = segments if detail is None else max(1, int(detail(c0, uv_of(k1, m1))))
                 rails = []
+                total = n + 2 * fp
                 for side in (0, 1):
                     rail = []
-                    for i in range(n + 1):
+                    for i in range(total + 1):
                         if i == 0:
                             corner = (node_corner(k, m, 1, side) if axis == 0
                                       else node_corner(k, m, side, 1))
-                        elif i == n:
+                        elif i == total:
                             corner = (node_corner(k1, m1, 0, side) if axis == 0
                                       else node_corner(k1, m1, side, 0))
                         else:
                             key = ("r", axis, k, m, i, side)
-                            f = i / n
                             if axis == 0:
-                                raw = (k + hs + (1.0 - ws) * f, m + (ht if side else -ht))
+                                f = rail_f(i, n, 1.0 - ws, lf_s)
+                                raw = (k + hs + f, m + (ht if side else -ht))
                             else:
-                                raw = (k + (hs if side else -hs), m + ht + (1.0 - wt) * f)
+                                f = rail_f(i, n, 1.0 - wt, lf_t)
+                                raw = (k + (hs if side else -hs), m + ht + f)
                             st[key] = raw
                             corner = (key, raw)
                         rail.append(corner)
                     rails.append(rail)
+                    if fp:
+                        rail_ends[(k, m, axis, side, 0)] = rail[:fp + 1]
+                        (kc1, mc1), j1 = canon(k1, m1)
+                        rail_ends[(kc1, mc1, axis, side, 1)] = [
+                            (key_, (raw_[0] - j1 * dk, raw_[1] - j1 * dm))
+                            for key_, raw_ in rail[::-1][:fp + 1]]
                 r0, r1 = rails
-                for i in range(n):
+                for i in range(total):
                     q = [r0[i], r0[i + 1], r1[i + 1], r1[i]]
                     if any(is_in(c[0]) for c in q):
                         kept.append(q)
@@ -1077,6 +1179,13 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
             kept.append(q)
     for (k, m) in kept_nodes - near:
         kept.append(node_quad(k, m))
+    if fp:
+        for (k, m) in kept_nodes | near:
+            for ds in (0, 1):
+                for dt in (0, 1):
+                    for q in _fillet_patch(k, m, ds, dt):
+                        if any(is_in(c[0]) for c in q):
+                            kept.append(q)
     if not kept:
         raise WireError("The pattern cells are larger than the surface")
 
@@ -1733,7 +1842,8 @@ def _build_part(sheet, s, detail, woven, rotation, name, max_faces):
         flat_verts, quads, corners = build_lattice(
             sheet, s.pattern, s.cell_width, s.cell_height, s.rib_width,
             detail.max_segments, offset=(s.offset_x, s.offset_y), detail=detail,
-            max_faces=max_faces, rotation=rotation, period=period)
+            max_faces=max_faces, rotation=rotation, period=period,
+            rounding=getattr(s, "corner_round", 0.0) / 100.0)
     except WireError as exc:
         if "larger than the surface" in str(exc):
             return None  # a part too small for even one cell

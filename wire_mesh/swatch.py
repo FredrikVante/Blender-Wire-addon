@@ -24,7 +24,7 @@ _min_half = 0.0  # half a pixel in mm, so thin ribs never vanish from the swatch
 METAL = (0.78, 0.79, 0.81)
 SWATCH_FIELDS = ("pattern", "cell_width", "cell_height", "rib_width", "pattern_scale",
                  "weft_diameter", "strand_count", "pattern_rotation", "offset_x",
-                 "offset_y", "rib_tilt")
+                 "offset_y", "rib_tilt", "corner_round")
 
 
 def _shade(b, alpha=1.0):
@@ -38,28 +38,55 @@ def _round(r):
 
 def _sheet_pixel(s, x, y, k):
     w, h = s.cell_width * k, s.cell_height * k
-    half = max(s.rib_width * k * 0.5, _min_half)
+    rib = max(s.rib_width * k, 2.0 * _min_half)
     if s.pattern == "SQUARE":
-        d1 = abs(x / w - round(x / w)) * w
-        d2 = abs(y / h - round(y / h)) * h
-        d = min(d1, d2)
-        if d > half:
-            return None
-        return _shade(0.9 if d1 < d2 else 0.75)
-    # Diamond: lattice vectors a = (w/2, h/2), b = (w/2, -h/2).
-    det = -w * h / 2.0
-    sa = (x * (-h / 2) - y * (w / 2)) / det
-    tb = ((w / 2) * y - (h / 2) * x) / det
-    la = math.hypot(w / 2, h / 2)
-    d_a = abs(tb - round(tb)) * (w * h / 2) / la  # distance to ribs along a
-    d_b = abs(sa - round(sa)) * (w * h / 2) / la  # distance to ribs along b
-    d = min(d_a, d_b)
-    if d > half:
+        ax, ay, bx, by = w, 0.0, 0.0, h
+    else:
+        ax, ay, bx, by = w / 2, h / 2, w / 2, -h / 2
+    det = ax * by - ay * bx
+    area = abs(det)
+    la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+    s_ = (x * by - y * bx) / det
+    t_ = (ax * y - ay * x) / det
+    hs, ht = rib * lb / area / 2, rib * la / area / 2
+    ls, lt = s_ - round(s_), t_ - round(t_)
+    on_a = abs(lt) <= ht   # on a rib running along a (constant t)
+    on_b = abs(ls) <= hs
+    tilt = min(1.0, s.rib_tilt / math.radians(30.0)) if s.pattern == "DIAMOND" else 0.0
+
+    def colour(along_a):
+        if tilt:
+            return _shade(0.82 + (0.15 if along_a else -0.2) * tilt)
+        return _shade(0.88 if along_a else 0.76)
+
+    if on_a or on_b:
+        return colour(on_a and not on_b if on_a != on_b else abs(lt) / ht < abs(ls) / hs)
+    rounding = min(max(getattr(s, "corner_round", 0.0) / 100.0, 0.0), 0.95)
+    if rounding <= 0.0:
         return None
-    tilt = min(1.0, s.rib_tilt / math.radians(30.0))
-    base = 0.82
-    return _shade(base + (0.15 if d_a < d_b else -0.2) * tilt + (0.0 if tilt else
-                  (0.06 if d_a < d_b else -0.06)))
+    lf = rounding * 0.5 * min((1.0 - 2 * hs) * la, (1.0 - 2 * ht) * lb)
+    # The hole corner at the nearest node, in the quadrant of this point.
+    sx, sy = math.copysign(1.0, ls), math.copysign(1.0, lt)
+    cs, ct = round(s_) + sx * hs, round(t_) + sy * ht
+    cx, cy = ax * cs + bx * ct, ay * cs + by * ct
+    d1 = (sx * ax / la, sx * ay / la)
+    d2 = (sy * bx / lb, sy * by / lb)
+    px, py = x - cx, y - cy
+    p1, p2 = px * d1[0] + py * d1[1], px * d2[0] + py * d2[1]
+    if p1 > lf or p2 > lf:
+        return None
+    bis = (d1[0] + d2[0], d1[1] + d2[1])
+    bl = math.hypot(*bis)
+    if bl < 1e-9:
+        return None
+    cos_half = max(1e-6, min(1.0, bl / 2.0))
+    half = math.acos(cos_half)
+    dist = lf / cos_half
+    ox, oy = bis[0] / bl * dist, bis[1] / bl * dist
+    radius = lf * math.tan(half)
+    if math.hypot(px - ox, py - oy) > radius:
+        return colour(p1 < p2)
+    return None
 
 
 def _woven_pixel(s, x, y, k):

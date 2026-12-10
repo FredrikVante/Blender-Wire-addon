@@ -394,6 +394,12 @@ def check_0_7_features():
     print(f"{'ok  ' if good else 'FAIL'} auto_rebuild: {before:,} -> {after:,} faces")
     out.append(good)
     s.auto_rebuild = False
+
+    # Rounded hole corners: quads only and closed, also across the seam of
+    # a wrapped wall (fillet patches meet ribs from the next period).
+    reset()
+    out.append(run_case("rounded_wrap", make_lapped_bin(),
+                        preset="Rounded expanded metal 6x4 mm"))
     return out
 
 

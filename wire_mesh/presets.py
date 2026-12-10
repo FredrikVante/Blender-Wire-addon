@@ -12,7 +12,7 @@ import bpy
 PRESET_FIELDS = (
     "pattern", "cell_width", "cell_height", "rib_width", "rib_depth", "pattern_scale",
     "segments", "pattern_rotation", "mode", "trim_top", "trim_distance", "edge_style",
-    "frame_radius", "frame_sides", "band_width", "band_thickness", "rib_tilt",
+    "frame_radius", "frame_sides", "band_width", "band_thickness", "rib_tilt", "corner_round",
     "weft_diameter", "strand_count", "wire_sides", "detail_mode", "segments_min",
     "segments_max", "detail_angle",
 )
@@ -26,6 +26,9 @@ BUILTIN = {
     "Expanded metal 6x4 mm": dict(pattern="DIAMOND", cell_width=6.0, cell_height=4.0,
                                   rib_width=0.6, rib_depth=0.5, segments=3,
                                   rib_tilt=TILT),
+    "Rounded expanded metal 6x4 mm": dict(pattern="DIAMOND", cell_width=6.0, cell_height=4.0,
+                                          rib_width=0.6, rib_depth=0.5, segments=3,
+                                          rib_tilt=TILT, corner_round=45.0),
     "Fine expanded metal 4x3 mm": dict(pattern="DIAMOND", cell_width=4.0, cell_height=3.0,
                                        rib_width=0.45, rib_depth=0.4, segments=3,
                                        rib_tilt=TILT),
