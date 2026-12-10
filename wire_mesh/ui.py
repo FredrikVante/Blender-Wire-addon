@@ -194,6 +194,10 @@ class WIREMESH_PT_pattern(_Sub, bpy.types.Panel):
             col = layout.column(align=True)
             col.prop(s, "rib_width", text="Rib Width (mm)")
             col.prop(s, "rib_depth", text="Depth (mm)")
+            col = layout.column(align=True)
+            col.prop(s, "bevel_width", text="Bevel (mm)")
+            if s.bevel_width > 0.0:
+                col.prop(s, "bevel_segments", text="Segments")
         layout.prop(s, "pattern_scale")
         layout.prop(s, "pattern_rotation")
         col = layout.column(align=True)
@@ -236,6 +240,8 @@ class WIREMESH_PT_placement(_Sub, bpy.types.Panel):
         layout.prop(s, "region_mode")
         if s.region_mode == "MATERIAL":
             layout.prop_search(s, "material_name", bpy.data, "materials")
+        elif s.region_mode == "SELECTED" and s.is_wire:
+            layout.operator("wire_mesh.save_region", icon=_icon("RESTRICT_SELECT_OFF", "NONE"))
         layout.prop(s, "side_mode")
         layout.prop(s, "hide_source")
 

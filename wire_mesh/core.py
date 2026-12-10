@@ -49,6 +49,27 @@ WEIGHT_LAYER = "wire_weight"
 # 1. Region
 # ---------------------------------------------------------------------------
 
+REGION_ATTR = "wire_mesh_region"
+
+
+def save_region(obj):
+    """Store the object's selected faces as the wire mesh region (a face
+    attribute), so Rebuild uses the same faces whatever is selected later.
+    Returns the number of faces saved."""
+    me = obj.data
+    attr = me.attributes.get(REGION_ATTR)
+    if attr is not None and (attr.domain != "FACE" or attr.data_type != "INT"):
+        me.attributes.remove(attr)
+        attr = None
+    if attr is None:
+        attr = me.attributes.new(REGION_ATTR, "INT", "FACE")
+    sel = [0] * len(me.polygons)
+    me.polygons.foreach_get("select", sel)
+    attr.data.foreach_set("value", [1 if x else 0 for x in sel])
+    me.update()
+    return sum(1 for x in sel if x)
+
+
 def extract_region(obj, depsgraph, region_mode="ALL", material_name="",
                    side_mode="AUTO", merge_distance=1e-5, trim_distance=None,
                    weight_group=None, notes=None, trim_axis="AUTO", seam_gap=0.0):
@@ -84,7 +105,13 @@ def extract_region(obj, depsgraph, region_mode="ALL", material_name="",
             raise WireError(f"Material '{material_name}' is not used by '{obj.name}'")
         drop = [f for f in bm.faces if f.material_index not in slots]
     elif region_mode == "SELECTED":
-        drop = [f for f in bm.faces if not f.select]
+        # The faces saved when the wire mesh was added (see save_region), so a
+        # later change of selection doesn't move the wire; else the selection.
+        saved = bm.faces.layers.int.get(REGION_ATTR)
+        if saved is not None and any(f[saved] for f in bm.faces):
+            drop = [f for f in bm.faces if not f[saved]]
+        else:
+            drop = [f for f in bm.faces if not f.select]
     else:
         drop = []
     if drop:
@@ -583,6 +610,38 @@ class FlatSheet:
         w = barycentric_transform(p, *self.tris_uv[i], Vector((wa, 0.0, 0.0)),
                                   Vector((wb, 0.0, 0.0)), Vector((wc, 0.0, 0.0))).x
         return min(max(w, 0.0), 1.0)
+
+
+_FLATTEN_CACHE = {}
+_FLATTEN_CACHE_SIZE = 6
+
+
+def _bm_key(bm, *extra):
+    """A hash of a bmesh's shape (positions, faces, detail weights)."""
+    import hashlib
+    h = hashlib.blake2b(digest_size=16)
+    bm.verts.index_update()
+    h.update(repr(extra).encode())
+    h.update(b"".join(v.co.to_tuple(6).__repr__().encode() for v in bm.verts))
+    h.update(b"".join(repr([v.index for v in f.verts]).encode() for f in bm.faces))
+    layer = bm.verts.layers.float.get(WEIGHT_LAYER)
+    if layer is not None:
+        h.update(repr([round(v[layer], 4) for v in bm.verts]).encode())
+    return h.hexdigest()
+
+
+def flatten_cached(bm, iterations=20, rotation=0.0):
+    """flatten(), reusing the result when the same surface is flattened again
+    (a Rebuild that only changed pattern settings). Flattening is the slowest
+    step on large one-piece parts."""
+    key = _bm_key(bm, iterations, round(rotation, 9))
+    sheet = _FLATTEN_CACHE.get(key)
+    if sheet is None:
+        sheet = flatten(bm, iterations, rotation=rotation)
+        if len(_FLATTEN_CACHE) >= _FLATTEN_CACHE_SIZE:
+            _FLATTEN_CACHE.pop(next(iter(_FLATTEN_CACHE)))
+        _FLATTEN_CACHE[key] = sheet
+    return sheet
 
 
 def flatten(bm, iterations=20, align_axis=Vector((1.0, 0.0, 0.0)), rotation=0.0):
@@ -1256,6 +1315,7 @@ def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
 
     me = bpy.data.meshes.new(name)
     me.from_pydata([tuple(v) for v in verts], [], faces)
+    _mark_bevel_edges(me, [(nv + a, nv + b) for (a, b), c in edge_count.items() if c == 1])
     uv = me.uv_layers.new(name="UVMap")
     flat_uv = [c / uv_scale for f in face_uv for p in f for c in p]
     uv.data.foreach_set("uv", flat_uv)
@@ -1265,6 +1325,48 @@ def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
     me.validate(clean_customdata=False)
     me.update()
     return me
+
+
+BEVEL_ATTR = "bevel_weight_edge"   # Blender's own bevel weight attribute
+BEVEL_MODIFIER = "Wire Bevel"
+
+
+def _mark_bevel_edges(me, edges):
+    """Give the rib top's outer edges a bevel weight of 1, so a Bevel
+    modifier limited to weights rounds only those (always quads)."""
+    if not edges:
+        return
+    want = {(a, b) if a < b else (b, a) for a, b in edges}
+    n = len(me.edges)
+    vs = [0] * (2 * n)
+    me.edges.foreach_get("vertices", vs)
+    weights = [0.0] * n
+    for i in range(n):
+        a, b = vs[2 * i], vs[2 * i + 1]
+        if ((a, b) if a < b else (b, a)) in want:
+            weights[i] = 1.0
+    attr = me.attributes.get(BEVEL_ATTR) or me.attributes.new(BEVEL_ATTR, "FLOAT", "EDGE")
+    attr.data.foreach_set("value", weights)
+
+
+def apply_bevel(wire):
+    """Add, update or remove the wire's bevel modifier to match its settings.
+    Cheap, so it runs live while the Bevel values change."""
+    s = wire.wire_mesh
+    mod = wire.modifiers.get(BEVEL_MODIFIER)
+    if s.bevel_width <= 0.0 or wire.data is None or BEVEL_ATTR not in wire.data.attributes:
+        if mod is not None:
+            wire.modifiers.remove(mod)
+        return
+    if mod is None:
+        mod = wire.modifiers.new(BEVEL_MODIFIER, "BEVEL")
+        mod.limit_method = "WEIGHT"
+        mod.miter_outer = "MITER_ARC"
+        mod.use_clamp_overlap = True
+    src = s.source
+    upm = units_per_mm(src, getattr(s, "units", "AUTO"))[0] if src is not None else 0.001
+    mod.width = s.bevel_width * upm
+    mod.segments = s.bevel_segments
 
 
 def fix_uv_mirroring(me):
@@ -1571,12 +1673,12 @@ def _wrap_repeat(s, woven):
 def _part_sheet(wrap, part, kind, s, up, repeat):
     """(sheet, rotation left for the lattice, notes) for one part."""
     if kind == "PLANE":
-        sheet = flatten(part, s.unwrap_iterations, rotation=s.pattern_rotation)
+        sheet = flatten_cached(part, s.unwrap_iterations, rotation=s.pattern_rotation)
         return wrap.anchor_sheet(sheet, part, up, s.pattern_rotation), 0.0, []
     if kind == "RING" and repeat is not None:
         sheet, notes = wrap.ring_sheet(part, up, repeat)
         return sheet, s.pattern_rotation, notes
-    return flatten(part, s.unwrap_iterations, rotation=s.pattern_rotation), 0.0, []
+    return flatten_cached(part, s.unwrap_iterations, rotation=s.pattern_rotation), 0.0, []
 
 
 def _build_part(sheet, s, detail, woven, rotation, name, max_faces):

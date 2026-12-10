@@ -117,6 +117,15 @@ class WireMeshSettings(bpy.types.PropertyGroup):
                ("TUBE", "Round Tube", "A round rim along the edge, like rolled wire"),
                ("BAND", "Flat Band", "A flat band along the edge, lying on the surface")),
         default="NONE")
+    bevel_width: FloatProperty(
+        name="Bevel", default=0.0, min=0.0, soft_max=0.5, precision=3,
+        update=lambda self, context: _bevel_changed(self),
+        description="Round the top edges of sheet-pattern ribs by this much (millimetres). "
+                    "0 turns it off. Changes show right away, without a rebuild")
+    bevel_segments: IntProperty(
+        name="Bevel Segments", default=2, min=1, max=6,
+        update=lambda self, context: _bevel_changed(self),
+        description="Segments across each bevel: 1 is a flat chamfer, 2 or more is rounded")
     frame_radius: _mm("Tube Radius", 3.0, 0.05, 20.0, "Radius of the rim tube")
     frame_sides: IntProperty(name="Tube Sides", default=12, min=4, max=64)
     band_width: _mm("Band Width", 5.0, 0.1, 50.0, "Width of the flat band")
@@ -161,11 +170,17 @@ SETTING_FIELDS = (
     "region_mode", "material_name", "side_mode", "trim_top", "trim_axis", "trim_distance",
     "edge_style", "frame_radius", "frame_sides", "band_width", "band_thickness",
     "units", "unwrap_iterations", "merge_distance", "seam_gap", "hide_source", "preset_name",
-    "face_limit",
+    "face_limit", "bevel_width", "bevel_segments",
 )
 
 # Settings that don't change the built mesh.
-_NOT_BUILT = {"preset_name", "hide_source"}
+_NOT_BUILT = {"preset_name", "hide_source", "bevel_width", "bevel_segments"}
+
+
+def _bevel_changed(s):
+    ob = s.id_data
+    if isinstance(ob, bpy.types.Object) and s.is_wire:
+        core.apply_bevel(ob)
 
 
 def settings_hash(s):

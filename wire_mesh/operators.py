@@ -39,6 +39,14 @@ def _replace_mesh(ob, new_me):
         bpy.data.meshes.remove(old)
 
 
+def _follow_source(ob, src):
+    """Parent a freshly built wire or edge object (built in world space) to
+    its source, so it moves with it."""
+    ob.parent = src
+    ob.matrix_parent_inverse = src.matrix_world.inverted()
+    ob.matrix_basis.identity()
+
+
 def _remove_object(ob):
     me = ob.data
     bpy.data.objects.remove(ob)
@@ -63,6 +71,9 @@ class WIREMESH_OT_generate(bpy.types.Operator):
         if src.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
         settings = context.scene.wire_mesh
+        if settings.region_mode == "SELECTED" and core.save_region(src) == 0:
+            self.report({"ERROR"}, "No faces are selected. Select the faces to cover in Edit Mode")
+            return {"CANCELLED"}
         try:
             res = core.generate(src, settings)
         except core.WireError as exc:
@@ -73,15 +84,18 @@ class WIREMESH_OT_generate(bpy.types.Operator):
         context.scene.collection.children.link(coll)
         wire = bpy.data.objects.new(res.wire_mesh.name, res.wire_mesh)
         coll.objects.link(wire)
+        _follow_source(wire, src)
         if src.active_material is not None:
             wire.data.materials.append(src.active_material)
         copy_settings(settings, wire.wire_mesh)
         wire.wire_mesh.is_wire = True
         wire.wire_mesh.source = src
+        core.apply_bevel(wire)
         _mark_built(wire.wire_mesh, res)
         if res.edge_mesh is not None:
             edge = bpy.data.objects.new(res.edge_mesh.name, res.edge_mesh)
             coll.objects.link(edge)
+            _follow_source(edge, src)
             if src.active_material is not None:
                 edge.data.materials.append(src.active_material)
             wire.wire_mesh.edge_object = edge
@@ -122,6 +136,8 @@ class WIREMESH_OT_rebuild(bpy.types.Operator):
             return {"CANCELLED"}
 
         _replace_mesh(wire, res.wire_mesh)
+        _follow_source(wire, src)
+        core.apply_bevel(wire)
         _mark_built(s, res)
         edge = s.edge_object
         if res.edge_mesh is None:
@@ -137,6 +153,8 @@ class WIREMESH_OT_rebuild(bpy.types.Operator):
             for mat in wire.data.materials:
                 edge.data.materials.append(mat)
             s.edge_object = edge
+        if s.edge_object is not None:
+            _follow_source(s.edge_object, src)
 
         if s.hide_source:
             src.hide_set(True)
@@ -348,6 +366,36 @@ class WIREMESH_OT_finish_paint(bpy.types.Operator):
         return bpy.ops.wire_mesh.rebuild()
 
 
+class WIREMESH_OT_save_region(bpy.types.Operator):
+    """Cover the faces selected on the source now, and rebuild"""
+
+    bl_idname = "wire_mesh.save_region"
+    bl_label = "Use Current Selection"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        wire = wire_object_for(context.active_object)
+        return wire is not None and wire.wire_mesh.source is not None
+
+    def execute(self, context):
+        wire = wire_object_for(context.active_object)
+        src = wire.wire_mesh.source
+        in_edit = context.active_object is src and src.mode == "EDIT"
+        if in_edit:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        count = core.save_region(src)
+        if in_edit:
+            bpy.ops.object.mode_set(mode="EDIT")
+        if count == 0:
+            self.report({"ERROR"}, "No faces are selected on the source")
+            return {"CANCELLED"}
+        if in_edit:
+            self.report({"INFO"}, f"Saved {count:,} faces. Click Rebuild Wire Mesh to update")
+            return {"FINISHED"}
+        return bpy.ops.wire_mesh.rebuild()
+
+
 classes = (
     WIREMESH_OT_generate,
     WIREMESH_OT_rebuild,
@@ -359,4 +407,5 @@ classes = (
     WIREMESH_OT_paint_detail,
     WIREMESH_OT_finish_paint,
     WIREMESH_OT_select_wire,
+    WIREMESH_OT_save_region,
 )

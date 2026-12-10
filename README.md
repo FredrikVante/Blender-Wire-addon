@@ -2,7 +2,7 @@
 
 A Blender extension (Blender 5.0+, macOS and Windows) that wraps expanded metal, grids and woven wire cloth onto any surface. It produces a clean, closed solid made only of quads.
 
-Status: **prototype (0.5.0)**.
+Status: **prototype (0.6.0)**.
 
 ![Diamond mesh on the built-in test tub](docs/test_tub.jpg)
 
@@ -24,19 +24,19 @@ Status: **prototype (0.5.0)**.
 1. Select a mesh and open the **Wire Mesh** tab in the 3D view sidebar (N).
 2. The panel shows the object's size in mm and the units used. If the object is in millimetres but the scene isn't, it offers **Set Scene to Millimetres**.
 3. Pick a preset or set the values, then click **Add Wire Mesh** (also in the Object menu).
-4. The new wire object keeps its own settings. Select it at any time, change values in the panel and click **Rebuild**. **Use as Defaults** (Advanced) copies its settings to the defaults for new wire meshes.
+4. The new wire object is parented to the source, so it moves with it. It keeps its own settings. Select it at any time, change values in the panel and click **Rebuild**. **Use as Defaults** (Advanced) copies its settings to the defaults for new wire meshes.
 
 | Section | Settings |
 |---|---|
-| Pattern | Diamond, square grid, or a woven pattern (plain, twill, lock crimp, inter-crimp, plain dutch, twill dutch, stranded). Sheet patterns: cell width and height, rib width and depth. Woven: warp and weft spacing and diameter, wires per strand, wire sides. All: **Scale %**, rotation, **Offset X/Y** |
+| Pattern | Diamond, square grid, or a woven pattern (plain, twill, lock crimp, inter-crimp, plain dutch, twill dutch, stranded). Sheet patterns: cell width and height, rib width and depth, optional **Bevel** (rounds the rib tops with a Bevel modifier; changes show live, stays all quads). Woven: warp and weft spacing and diameter, wires per strand, wire sides. All: **Scale %**, rotation, **Offset X/Y** |
 | Detail | **Fixed** (same segments everywhere), **Auto** (one more segment per set angle the surface bends under a rib, between min and max), or **Weight Paint** (paint a vertex group on the source: weight 0 = min segments, 1 = max). **Paint Detail** opens Weight Paint on the source with the group ready; **Rebuild Wire Mesh** goes back and rebuilds |
-| Placement | **Wrap** (Basket Wrap for walls that go around, or Flat Sheet), Cut Through or Relief, surface offset, region (whole object, material, selected faces), outer side only, hide source |
+| Placement | **Wrap** (Basket Wrap for walls that go around, or Flat Sheet), Cut Through or Relief, surface offset, region (whole object, material, selected faces), outer side only, hide source. With Selected Faces, the faces selected when you click Add are saved on the source; **Use Current Selection** updates them |
 | Edge | **Straight top edge** (cuts a set distance below the rim, square to the rim however the object is rotated; or to the object or world Z), edge finish: none (the default; ribs end flush), round tube, or flat band |
 | Advanced | Object units (Auto, Scene, 1 unit = 1 mm), flatten iterations, weld distance, **Close Gaps** (stitch slits narrower than this, 6 mm by default), face limit |
 
 All sizes are in millimetres. **Auto** units detect CAD and STEP imports with 1 unit = 1 mm.
 
-**Presets:** twelve built-in presets in three categories (Expanded metal, Grids, Woven wire), picked from a large thumbnail gallery. **+** saves the current settings as your own preset in any category; type a new category name (for example *Baskets*) to start a new group. **−** deletes one of your presets. User presets are JSON files in the extension's user folder, so they survive updates and can be shared.
+**Presets:** twelve built-in presets, with thumbnails that all show the same 40 × 40 mm patch so sizes compare at a glance, in three categories (Expanded metal, Grids, Woven wire), picked from a large thumbnail gallery. **+** saves the current settings as your own preset in any category; type a new category name (for example *Baskets*) to start a new group. **−** deletes one of your presets. User presets are JSON files in the extension's user folder, so they survive updates and can be shared.
 
 **Status:** below the gallery, a green dot means the wire mesh matches its settings. A red dot means a setting changed since the last build, and the Rebuild button turns red until you click it. The preset name shows *(edited)* after you change one of its values, and the last build's face count and detail are listed.
 
@@ -51,6 +51,12 @@ blender --command extension build --source-dir wire_mesh --output-dir .
 ```
 
 Then drag the resulting zip into Blender, or use **Edit > Preferences > Get Extensions > Install from Disk**.
+
+## Thumbnails
+
+```
+blender -b --factory-startup -P tools/make_thumbnails.py
+```
 
 ## Tests
 

@@ -309,6 +309,86 @@ def stray_vertices(wire, ob=None, limit_mm=6.0):
     return bad
 
 
+def _world_bounds(ob):
+    from mathutils import Vector
+    pts = [ob.matrix_world @ Vector(c) for c in ob.bound_box]
+    return (Vector([min(p[i] for p in pts) for i in range(3)]),
+            Vector([max(p[i] for p in pts) for i in range(3)]))
+
+
+def check_0_6_features():
+    """Parenting, the saved region, the bevel modifier and the flatten cache."""
+    from wire_mesh import core
+    out = []
+
+    # The wire follows its source when it is moved, and stays put on Rebuild.
+    reset()
+    tub = make_tub()
+    ok = run_case("follow_source", tub, preset="Expanded metal 6x4 mm")
+    wire = bpy.context.active_object
+    before = _world_bounds(wire)[0].copy()
+    tub.location.x += 0.5
+    bpy.context.view_layer.update()
+    moved = _world_bounds(wire)[0]
+    good = ok and wire.parent == tub and abs(moved.x - before.x - 0.5) < 1e-4
+    res = bpy.ops.wire_mesh.rebuild()
+    bpy.context.view_layer.update()
+    after = _world_bounds(wire)[0]
+    good &= res == {"FINISHED"} and (after - moved).length < 1e-3
+    print(f"{'ok' if good else 'FAIL':4} follow_source: wire moves with its source and stays put on Rebuild")
+    out.append(good)
+
+    # Selected Faces: Rebuild uses the faces saved on Add, not a later selection.
+    reset()
+    tub = make_tub()
+    for p in tub.data.polygons:
+        p.select = p.center.x > 0.0
+    ok = run_case("saved_region", tub, region_mode="SELECTED", edge_style="NONE")
+    wire = bpy.context.active_object
+    n1 = len(wire.data.polygons)
+    for p in tub.data.polygons:
+        p.select = True
+    bpy.ops.wire_mesh.rebuild()
+    n2 = len(wire.data.polygons)
+    good = ok and n1 == n2
+    print(f"{'ok' if good else 'FAIL':4} saved_region: {n1:,} faces on Add, {n2:,} after Rebuild "
+          f"with all faces selected (same expected)")
+    out.append(good)
+
+    # Bevel: a weighted modifier on the rib tops; output stays all quads.
+    reset()
+    tub = make_tub()
+    ok = run_case("bevel", tub, preset="Expanded metal 6x4 mm")
+    wire = bpy.context.active_object
+    wire.wire_mesh.bevel_width = 0.1
+    mod = wire.modifiers.get(core.BEVEL_MODIFIER)
+    dg = bpy.context.evaluated_depsgraph_get()
+    me = wire.evaluated_get(dg).to_mesh()
+    nq = sum(1 for p in me.polygons if len(p.vertices) != 4)
+    n_bev = len(me.polygons)
+    wire.to_mesh_clear()
+    wire.wire_mesh.bevel_width = 0.0
+    good = ok and mod is not None and nq == 0 and n_bev > len(wire.data.polygons) \
+        and wire.modifiers.get(core.BEVEL_MODIFIER) is None
+    print(f"{'ok' if good else 'FAIL':4} bevel: {n_bev:,} faces with bevel, {nq} non-quads, "
+          f"removed at 0")
+    out.append(good)
+
+    # Flatten cache: a pattern-only rebuild reuses the flattened sheet.
+    reset()
+    tub = make_tub(open_top=False)
+    core._FLATTEN_CACHE.clear()
+    ok = run_case("flatten_cache", tub, wrap_mode="FLAT", edge_style="NONE")
+    wire = bpy.context.active_object
+    cached = len(core._FLATTEN_CACHE)
+    wire.wire_mesh.cell_width = 7.0
+    bpy.ops.wire_mesh.rebuild()
+    good = ok and cached >= 1 and len(core._FLATTEN_CACHE) == cached
+    print(f"{'ok' if good else 'FAIL':4} flatten_cache: {cached} sheet(s) cached, reused on Rebuild")
+    out.append(good)
+    return out
+
+
 def main():
     files, render_dir = args()
     results = []
@@ -358,6 +438,7 @@ def main():
         good = on_plate > 0.05 * len(zs)
         print(f"{'ok' if good else 'FAIL':4} {name}: {on_plate:,} vertices on the bottom plate")
         results.append(ok and good)
+    results += check_0_6_features()
     from wire_mesh import presets
     for preset in [k for k, v in presets.BUILTIN.items() if v["pattern"] not in ("DIAMOND", "SQUARE")]:
         reset()
