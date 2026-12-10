@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "wire_mesh"
-version = "0.6.0"
+version = "0.7.0"
 name = "Wire Mesh"
 tagline = "Wrap quad-only expanded metal and woven wire onto any surface"
 maintainer = "FredrikVante"

@@ -316,6 +316,92 @@ def _world_bounds(ob):
             Vector([max(p[i] for p in pts) for i in range(3)]))
 
 
+def check_cup_wrap():
+    """With Wrap set to "One-Piece Too", a one-piece tray (walls and floor
+    joined) wraps its walls around the rim, unless the wrap would twist the
+    pattern; then, and with plain Basket Wrap, it is one flattened sheet."""
+    from wire_mesh import wrap
+    out = []
+    seen = []
+    orig = wrap._split_cup
+
+    def spy(bm, comp, up, repeat=None):
+        r = orig(bm, comp, up, repeat)
+        seen.append([k for k, _ in r] if r else None)
+        return r
+
+    wrap._split_cup = spy
+    try:
+        for name, bevel, mode, want_ring in (("cup_wrap", 0.03, "ALL", True),
+                                             ("cup_fallback", 0.015, "ALL", False),
+                                             ("cup_default_sheet", 0.03, "AUTO", False)):
+            reset()
+            seen.clear()
+            ok = run_case(name, make_tub(bevel=bevel), preset="Expanded metal 6x4 mm",
+                          wrap_mode=mode)
+            ring = any(r and "RING" in r for r in seen)
+            good = ok and ring == want_ring
+            print(f"{'ok  ' if good else 'FAIL'} {name}: parts {seen}")
+            out.append(good)
+    finally:
+        wrap._split_cup = orig
+    return out
+
+
+def check_0_7_features():
+    """Swatch, viewport preview and Auto Rebuild."""
+    from wire_mesh import live, preview, presets, swatch
+    out = []
+
+    reset()
+    s = bpy.context.scene.wire_mesh
+    empty = []
+    for name, values in presets.BUILTIN.items():
+        presets.apply(s, values)
+        px = swatch.pixels(s)
+        cover = sum(px[3::4]) / (swatch.SIZE * swatch.SIZE)
+        if cover < 0.03:
+            empty.append(f"{name} ({cover:.0%})")
+    good = not empty
+    print(f"{'ok  ' if good else 'FAIL'} swatch: every preset draws" + (f"; bad: {empty}" if empty else ""))
+    out.append(good)
+
+    tub = make_tub()
+    for o in bpy.context.view_layer.objects:
+        o.select_set(False)
+    tub.select_set(True)
+    bpy.context.view_layer.objects.active = tub
+    r = bpy.ops.wire_mesh.preview()
+    lines = preview._previews.get(tub.name, {}).get("lines", 0)
+    current = preview.is_current(tub, s)
+    s.cell_width += 1.0
+    stale = not preview.is_current(tub, s)
+    bpy.ops.wire_mesh.generate()
+    cleared = not preview.has_preview(tub)
+    good = "FINISHED" in r and lines > 100 and current and stale and cleared
+    print(f"{'ok  ' if good else 'FAIL'} preview: {lines:,} lines, current {current}, "
+          f"stale after edit {stale}, cleared by Add {cleared}")
+    out.append(good)
+
+    wire = bpy.context.active_object
+    s.auto_rebuild = True
+    before = len(wire.data.polygons)
+    wire.wire_mesh.cell_width *= 1.5
+    for _ in range(6):
+        live._tick()
+    after = len(wire.data.polygons)
+    good = not props_needs_rebuild(wire) and after != before
+    print(f"{'ok  ' if good else 'FAIL'} auto_rebuild: {before:,} -> {after:,} faces")
+    out.append(good)
+    s.auto_rebuild = False
+    return out
+
+
+def props_needs_rebuild(wire):
+    from wire_mesh.props import needs_rebuild
+    return needs_rebuild(wire.wire_mesh)
+
+
 def check_0_6_features():
     """Parenting, the saved region, the bevel modifier and the flatten cache."""
     from wire_mesh import core
@@ -439,6 +525,8 @@ def main():
         print(f"{'ok' if good else 'FAIL':4} {name}: {on_plate:,} vertices on the bottom plate")
         results.append(ok and good)
     results += check_0_6_features()
+    results += check_cup_wrap()
+    results += check_0_7_features()
     from wire_mesh import presets
     for preset in [k for k, v in presets.BUILTIN.items() if v["pattern"] not in ("DIAMOND", "SQUARE")]:
         reset()

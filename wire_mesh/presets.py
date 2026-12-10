@@ -12,24 +12,37 @@ import bpy
 PRESET_FIELDS = (
     "pattern", "cell_width", "cell_height", "rib_width", "rib_depth", "pattern_scale",
     "segments", "pattern_rotation", "mode", "trim_top", "trim_distance", "edge_style",
-    "frame_radius", "frame_sides", "band_width", "band_thickness",
+    "frame_radius", "frame_sides", "band_width", "band_thickness", "rib_tilt",
     "weft_diameter", "strand_count", "wire_sides", "detail_mode", "segments_min",
     "segments_max", "detail_angle",
 )
 
+TILT = math.radians(20.0)  # strand tilt of the expanded-metal presets
+
 CATEGORIES = ("Expanded metal", "Grids", "Woven wire")
+GRID_PATTERNS = {"SQUARE", "WELDED"}
 
 BUILTIN = {
     "Expanded metal 6x4 mm": dict(pattern="DIAMOND", cell_width=6.0, cell_height=4.0,
-                                  rib_width=0.6, rib_depth=0.5, segments=3),
+                                  rib_width=0.6, rib_depth=0.5, segments=3,
+                                  rib_tilt=TILT),
     "Fine expanded metal 4x3 mm": dict(pattern="DIAMOND", cell_width=4.0, cell_height=3.0,
-                                       rib_width=0.45, rib_depth=0.4, segments=3),
+                                       rib_width=0.45, rib_depth=0.4, segments=3,
+                                       rib_tilt=TILT),
     "Diamond 7x7 mm": dict(pattern="DIAMOND", cell_width=7.0, cell_height=7.0,
-                           rib_width=0.6, rib_depth=0.6, segments=3),
+                           rib_width=0.6, rib_depth=0.6, segments=3,
+                           rib_tilt=TILT),
     "Coarse grille 12x8 mm": dict(pattern="DIAMOND", cell_width=12.0, cell_height=8.0,
-                                  rib_width=1.2, rib_depth=1.0, segments=4),
+                                  rib_width=1.2, rib_depth=1.0, segments=4,
+                                  rib_tilt=TILT),
     "Square grid 5 mm": dict(pattern="SQUARE", cell_width=5.0, cell_height=5.0,
                              rib_width=0.6, rib_depth=0.6, segments=3, pattern_rotation=0.0),
+    "Welded grid 12.7 mm": dict(pattern="WELDED", cell_width=12.7, cell_height=12.7,
+                                rib_width=1.6, weft_diameter=0.0, wire_sides=8,
+                                pattern_rotation=0.0),
+    "Welded grid 6 mm": dict(pattern="WELDED", cell_width=6.0, cell_height=6.0,
+                             rib_width=0.8, weft_diameter=0.0, wire_sides=8,
+                             pattern_rotation=0.0),
     "Plain weave 5 mm": dict(pattern="PLAIN_WEAVE", cell_width=5.0, cell_height=5.0,
                              rib_width=1.0, weft_diameter=0.0, wire_sides=8,
                              pattern_rotation=0.0),
@@ -56,7 +69,7 @@ BUILTIN = {
 
 for _values in BUILTIN.values():
     _values["category"] = ("Expanded metal" if _values["pattern"] == "DIAMOND"
-                           else "Grids" if _values["pattern"] == "SQUARE" else "Woven wire")
+                           else "Grids" if _values["pattern"] in GRID_PATTERNS else "Woven wire")
 
 
 def category_of(values):
@@ -64,7 +77,8 @@ def category_of(values):
     if cat:
         return cat
     pattern = values.get("pattern")
-    return "Expanded metal" if pattern == "DIAMOND" else "Grids" if pattern == "SQUARE" else "Woven wire"
+    return ("Expanded metal" if pattern == "DIAMOND"
+            else "Grids" if pattern in GRID_PATTERNS else "Woven wire")
 
 
 def categories():

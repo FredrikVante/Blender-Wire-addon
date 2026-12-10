@@ -25,13 +25,20 @@ SPECS = {
     "PLAIN_DUTCH": dict(order="PLAIN", profile="WAVE", dutch=True),
     "TWILL_DUTCH": dict(order="TWILL", profile="WAVE", dutch=True),
     "STRANDED": dict(order="PLAIN", profile="WAVE", stranded=True),
+    # Welded mesh: straight wires in two layers, the cross wires lying on top
+    # and sunk a little into the line wires where they are welded.
+    "WELDED": dict(order="WELDED", profile="WAVE", welded=True),
 }
+
+WELD_SINK = 0.15  # how far the two layers sink into each other, in diameters
 
 
 def warp_over(order, i, j):
     """True when warp wire i passes over weft wire j."""
     if order == "TWILL":
         return ((i + j) % 4) < 2
+    if order == "WELDED":
+        return False
     return (i + j) % 2 == 0
 
 
@@ -111,7 +118,10 @@ def build_weave(sheet, pattern, spacing_u, spacing_v, d_warp, d_weft, strands,
         what = "strand" if count > 1 else "wire"
         raise WireError(f"The wire spacing is smaller than the {what} width. "
                         f"Use a larger spacing or thinner wires.")
-    if spec.get("dutch"):
+    if spec.get("welded"):
+        sink = WELD_SINK * min(d_warp, d_weft)
+        a_warp = a_weft = ((d_warp + d_weft) * 0.5 - sink) * 0.5
+    elif spec.get("dutch"):
         a_warp, a_weft = 0.0, (d_warp + d_weft) * 0.5
     else:
         a_warp, a_weft = d_weft * 0.5, d_warp * 0.5
@@ -155,7 +165,7 @@ def build_weave(sheet, pattern, spacing_u, spacing_v, d_warp, d_weft, strands,
     turns = 0
     if period:
         turns = round(period / spacing_u)
-        if abs(turns * spacing_u - period) > 1e-6 * period or turns % (4 if order == "TWILL" else 2):
+        if abs(turns * spacing_u - period) > 1e-6 * period or turns % {"TWILL": 4, "WELDED": 1}.get(order, 2):
             raise WireError("Internal error: the ring length is not a whole number of repeats")
         # One period of warp wires; the weft runs once around.
         i0 = math.ceil((0.0 - ou) / spacing_u - 1e-9)

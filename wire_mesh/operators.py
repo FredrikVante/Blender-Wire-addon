@@ -107,6 +107,8 @@ class WIREMESH_OT_generate(bpy.types.Operator):
             ob.select_set(False)
         wire.select_set(True)
         context.view_layer.objects.active = wire
+        from . import preview
+        preview.clear(src)
         _report_result(self, res)
         return {"FINISHED"}
 
@@ -366,6 +368,43 @@ class WIREMESH_OT_finish_paint(bpy.types.Operator):
         return bpy.ops.wire_mesh.rebuild()
 
 
+class WIREMESH_OT_preview(bpy.types.Operator):
+    """Draw the pattern's ribs or wires on the object as lines, without building
+    the mesh. Quicker than Add Wire Mesh, and it makes that quicker too.
+    Click again to hide the lines"""
+
+    bl_idname = "wire_mesh.preview"
+    bl_label = "Preview Pattern"
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        return (ob is not None and ob.type == "MESH" and ob.mode == "OBJECT"
+                and wire_object_for(ob) is None)
+
+    def execute(self, context):
+        from . import preview
+        ob = context.active_object
+        s = context.scene.wire_mesh
+        if preview.is_current(ob, s):
+            preview.clear(ob)
+            return {"FINISHED"}
+        if s.region_mode == "SELECTED" and core.save_region(ob) == 0:
+            self.report({"ERROR"}, "No faces are selected. Select the faces to cover in Edit Mode")
+            return {"CANCELLED"}
+        try:
+            lines, notes = preview.make(ob, s)
+        except core.WireError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        msg = f"Preview: {lines:,} line segments"
+        if notes:
+            self.report({"WARNING"}, msg + ". " + ". ".join(notes))
+        else:
+            self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
 class WIREMESH_OT_save_region(bpy.types.Operator):
     """Cover the faces selected on the source now, and rebuild"""
 
@@ -408,4 +447,5 @@ classes = (
     WIREMESH_OT_finish_paint,
     WIREMESH_OT_select_wire,
     WIREMESH_OT_save_region,
+    WIREMESH_OT_preview,
 )

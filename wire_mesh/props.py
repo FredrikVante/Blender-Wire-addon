@@ -80,6 +80,11 @@ class WireMeshSettings(bpy.types.PropertyGroup):
                 "Walls that go all the way around (a bin or basket) get the pattern wrapped "
                 "around them with a whole number of cells, so it closes with no seam. "
                 "Flat bottoms get a straight pattern"),
+               ("ALL", "Basket Wrap, One-Piece Too",
+                "Also wrap the walls of a tray made in one piece (walls and floor joined) "
+                "around its rim, with the floor getting its own straight pattern. Keeps the "
+                "cells level all the way round, but tight tapered corners can ripple; "
+                "Basket Wrap presses such a tray from one sheet instead"),
                ("FLAT", "Flat Sheet", "Unwrap every part as one flat sheet")),
         default="AUTO",
         description="How the pattern is laid onto the surface")
@@ -117,6 +122,10 @@ class WireMeshSettings(bpy.types.PropertyGroup):
                ("TUBE", "Round Tube", "A round rim along the edge, like rolled wire"),
                ("BAND", "Flat Band", "A flat band along the edge, lying on the surface")),
         default="NONE")
+    rib_tilt: FloatProperty(
+        name="Rib Tilt", default=0.0, min=0.0, max=math.radians(45.0), subtype="ANGLE",
+        description="Tilt every strand of a diamond pattern like real expanded metal, "
+                    "whose strands are turned so they catch the light. 0 keeps them flat")
     bevel_width: FloatProperty(
         name="Bevel", default=0.0, min=0.0, soft_max=0.5, precision=3,
         update=lambda self, context: _bevel_changed(self),
@@ -143,6 +152,10 @@ class WireMeshSettings(bpy.types.PropertyGroup):
     seam_gap: _mm("Close Gaps", 6.0, 0.0, 30.0,
                   "Stitch open edges running side by side closer than this, such as the seam "
                   "of a rolled sheet-metal bin that the CAD model leaves open. 0 turns it off")
+    auto_rebuild: BoolProperty(
+        name="Auto Rebuild", default=False,
+        description="Rebuild the selected wire mesh by itself shortly after a setting changes. "
+                    "Large meshes take a few seconds each time, so turn it off for heavy work")
     hide_source: BoolProperty(name="Hide Source", default=True,
                               description="Hide the source object in the viewport and in renders")
 
@@ -170,7 +183,7 @@ SETTING_FIELDS = (
     "region_mode", "material_name", "side_mode", "trim_top", "trim_axis", "trim_distance",
     "edge_style", "frame_radius", "frame_sides", "band_width", "band_thickness",
     "units", "unwrap_iterations", "merge_distance", "seam_gap", "hide_source", "preset_name",
-    "face_limit", "bevel_width", "bevel_segments",
+    "face_limit", "bevel_width", "bevel_segments", "rib_tilt",
 )
 
 # Settings that don't change the built mesh.

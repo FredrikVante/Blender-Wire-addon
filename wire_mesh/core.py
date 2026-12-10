@@ -813,10 +813,11 @@ PATTERNS = (
     ("PLAIN_DUTCH", "Plain dutch", "Thick straight warp wires, thin weft wires packed tight around them"),
     ("TWILL_DUTCH", "Twill dutch", "Dutch weave with a twill (over two, under two) weft"),
     ("STRANDED", "Stranded", "Plain weave of flat bundles of parallel wires"),
+    ("WELDED", "Welded grid", "Straight round wires in two layers, welded where they cross"),
 )
 
 WOVEN_PATTERNS = {"PLAIN_WEAVE", "TWILL_WEAVE", "LOCK_CRIMP", "INTER_CRIMP",
-                  "PLAIN_DUTCH", "TWILL_DUTCH", "STRANDED"}
+                  "PLAIN_DUTCH", "TWILL_DUTCH", "STRANDED", "WELDED"}
 
 
 def is_woven(pattern):
@@ -1245,8 +1246,43 @@ def _smooth_2d(pts, cyclic, iterations):
 # 4. Wrap and extrude
 # ---------------------------------------------------------------------------
 
+def rib_lift(flat_verts, pattern, width, height, rib_width, offset=(0.0, 0.0),
+             rotation=0.0, tilt=0.0):
+    """Per-vertex shift along the surface normal that tilts every strand of
+    expanded metal by `tilt` (radians), like louvres: the strands are turned
+    so their tops face the same way (along the cell height), which is what
+    makes real expanded metal glint. Smooth across rib/node joins."""
+    if not tilt:
+        return None
+    a, b = _rotated_vectors(pattern, width, height, rotation)
+    det = a.x * b.y - a.y * b.x
+    area = abs(det)
+    hs = rib_width * b.length / area / 2
+    ht = rib_width * a.length / area / 2
+    d = Vector((-math.sin(rotation), math.cos(rotation)))
+    ad, bd = a.dot(d), b.dot(d)
+    k = math.tan(tilt)
+    ou, ov = offset
+
+    def part(x, h):
+        x -= round(x)
+        ax = abs(x)
+        if ax <= h:
+            return x
+        # Fade out past the rib edge, so a rib's far side doesn't jump.
+        return math.copysign(h * max(0.0, 1.0 - (ax - h) / h), x)
+
+    out = []
+    for u, v in flat_verts:
+        u, v = u - ou, v - ov
+        s_ = (u * b.y - v * b.x) / det
+        t_ = (a.x * v - a.y * u) / det
+        out.append(k * (part(s_, hs) * ad + part(t_, ht) * bd))
+    return out
+
+
 def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
-                      name="Wire Mesh", corner_flat=None):
+                      name="Wire Mesh", corner_flat=None, lift=None):
     """Map flat vertices onto the surface and extrude them to a closed solid.
 
     `offset` is the distance of the bottom face from the surface along the
@@ -1270,10 +1306,11 @@ def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
     quads = oriented
 
     bottom, top = [], []
-    for (u, v) in flat_verts:
+    for i, (u, v) in enumerate(flat_verts):
         p, n = sheet.to_surface(u, v)
-        bottom.append(p + n * offset)
-        top.append(p + n * (offset + depth))
+        o = offset + (lift[i] if lift is not None else 0.0)
+        bottom.append(p + n * o)
+        top.append(p + n * (o + depth))
     nv = len(flat_verts)
     verts = bottom + top
 
@@ -1597,11 +1634,12 @@ def generate(obj, settings):
     wires, edges = [], []
     try:
         up = trim_up_axis(bm, obj, getattr(s, "trim_axis", "AUTO"))
-        wrap_on = getattr(s, "wrap_mode", "AUTO") == "AUTO"
+        wrap_on = getattr(s, "wrap_mode", "AUTO") in ("AUTO", "ALL")
+        cups = getattr(s, "wrap_mode", "AUTO") == "ALL"
         repeat, why_not = _wrap_repeat(s, woven)
         if wrap_on and repeat is None:
             wrap_on = False
-        parts = wrap.split_parts(bm, up, wrap_on)
+        parts = wrap.split_parts(bm, up, wrap_on, repeat if wrap_on else None, cups)
         if why_not and any(kind == "RING" for kind, _ in parts):
             res.notes.append(why_not)
         total_area = sum(f.calc_area() for f in bm.faces) or 1.0
@@ -1662,7 +1700,7 @@ def _wrap_repeat(s, woven):
         if s.pattern_rotation:
             return None, ("Basket Wrap is off because woven patterns can't be rotated "
                           "around a ring. Set Rotation to 0 to use it.")
-        return s.cell_width * (4 if order == "TWILL" else 2), ""
+        return s.cell_width * {"TWILL": 4, "WELDED": 1}.get(order, 2), ""
     rep = lattice_repeat(s.pattern, s.cell_width, s.cell_height, s.pattern_rotation)
     if rep is None:
         return None, ("Basket Wrap is off because this Rotation doesn't repeat around a "
@@ -1676,7 +1714,7 @@ def _part_sheet(wrap, part, kind, s, up, repeat):
         sheet = flatten_cached(part, s.unwrap_iterations, rotation=s.pattern_rotation)
         return wrap.anchor_sheet(sheet, part, up, s.pattern_rotation), 0.0, []
     if kind == "RING" and repeat is not None:
-        sheet, notes = wrap.ring_sheet(part, up, repeat)
+        sheet, notes = wrap.ring_sheet_cached(part, up, repeat)
         return sheet, s.pattern_rotation, notes
     return flatten_cached(part, s.unwrap_iterations, rotation=s.pattern_rotation), 0.0, []
 
@@ -1704,8 +1742,12 @@ def _build_part(sheet, s, detail, woven, rotation, name, max_faces):
         offset = s.surface_gap
     else:
         offset = -s.rib_depth / 2 + s.surface_gap
+    lift = None
+    if s.pattern == "DIAMOND" and getattr(s, "rib_tilt", 0.0) > 0.0:
+        lift = rib_lift(flat_verts, s.pattern, s.cell_width, s.cell_height, s.rib_width,
+                        offset=(s.offset_x, s.offset_y), rotation=rotation, tilt=s.rib_tilt)
     return wrap_and_solidify(sheet, flat_verts, quads, s.rib_depth, offset,
-                             name=name, corner_flat=corners)
+                             name=name, corner_flat=corners, lift=lift)
 
 
 def _build_edge(sheet, part, s, name):
@@ -1753,3 +1795,74 @@ def _too_dense_message(exc, scale):
             f"limit of {exc.limit / 1e6:g} million. Scale is {scale:.0f}%: try {need}% or "
             f"more, or use larger spacing, fewer wire sides or less detail. "
             f"The limit can be raised under Advanced.")
+
+
+def preview_lines(obj, settings, max_lines=400000):
+    """Rib (or wire) centre lines of the pattern on the surface, for a quick
+    look before building. Returns (points in the object's local space, two
+    per line, notes). Uses the same region, wrap and flattening as
+    `generate`, so it also warms the flatten cache for the build that follows.
+    """
+    if obj is None or obj.type != "MESH":
+        raise WireError("Select a mesh object")
+    upm, _ = units_per_mm(obj, getattr(settings, "units", "AUTO"))
+    s = _Scaled(settings, upm)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    trim = s.trim_distance if s.trim_top else None
+    notes = []
+    bm = extract_region(obj, depsgraph, s.region_mode, s.material_name,
+                        s.side_mode, s.merge_distance, trim, None, notes,
+                        getattr(s, "trim_axis", "AUTO"), getattr(s, "seam_gap", 0.0))
+    from . import wrap
+    woven = is_woven(s.pattern)
+    to_local = obj.matrix_world.inverted()
+    lift = (s.rib_width if woven else s.rib_depth) * 0.6 + s.surface_gap
+    out = []
+    try:
+        up = trim_up_axis(bm, obj, getattr(s, "trim_axis", "AUTO"))
+        wrap_on = getattr(s, "wrap_mode", "AUTO") in ("AUTO", "ALL")
+        cups = getattr(s, "wrap_mode", "AUTO") == "ALL"
+        repeat, _why = _wrap_repeat(s, woven)
+        if wrap_on and repeat is None:
+            wrap_on = False
+        parts = wrap.split_parts(bm, up, wrap_on, repeat if wrap_on else None, cups)
+        for kind, faces in parts:
+            part = wrap.sub_bmesh(bm, faces)
+            try:
+                sheet, rot, _n = _part_sheet(wrap, part, kind, s, up, repeat)
+            finally:
+                part.free()
+            if woven:
+                a = Vector((s.cell_width, 0.0))
+                b = Vector((0.0, s.cell_height))
+            else:
+                a, b = _rotated_vectors(s.pattern, s.cell_width, s.cell_height, rot)
+            det = a.x * b.y - a.y * b.x
+            ou, ov = s.offset_x, s.offset_y
+            for uvs, pos, nrm in zip(sheet.tris_uv, sheet.tris_pos, sheet.tris_nrm):
+                st = []
+                for p in uvs:
+                    u, v = p.x - ou, p.y - ov
+                    st.append(((u * b.y - v * b.x) / det, (a.x * v - a.y * u) / det))
+                pts = [pos[i] + nrm[i] * lift for i in range(3)]
+                for f in (0, 1):
+                    vals = [c[f] for c in st]
+                    lo, hi = min(vals), max(vals)
+                    for level in range(math.ceil(lo), math.floor(hi) + 1):
+                        cut = []
+                        for i, j in ((0, 1), (1, 2), (2, 0)):
+                            vi, vj = vals[i], vals[j]
+                            if (vi - level) * (vj - level) < 0.0 or (vi == level and vj != level):
+                                t = (level - vi) / (vj - vi)
+                                cut.append(pts[i].lerp(pts[j], t))
+                        if len(cut) >= 2:
+                            out.append(to_local @ cut[0])
+                            out.append(to_local @ cut[1])
+                if len(out) > max_lines * 2:
+                    raise WireError("The pattern is too fine to preview here. "
+                                    "Use a larger Scale or add the wire mesh directly.")
+    finally:
+        bm.free()
+    if not out:
+        raise WireError("No pattern fits on the surface. Use a smaller cell size.")
+    return out, notes

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import bpy
 
-from . import core, presets, previews
+from . import core, presets, preview, previews, swatch
 from .props import needs_rebuild, wire_for_context, wires_on
 
 
@@ -101,6 +101,7 @@ class WIREMESH_PT_main(bpy.types.Panel):
         elif wire is not None:
             col.alert = stale
             col.operator("wire_mesh.rebuild", icon="FILE_REFRESH")
+            layout.prop(context.scene.wire_mesh, "auto_rebuild")
         elif existing:
             col.operator("wire_mesh.select_wire", text="Select Its Wire Mesh",
                          icon="RESTRICT_SELECT_OFF").name = existing[0].name
@@ -108,6 +109,13 @@ class WIREMESH_PT_main(bpy.types.Panel):
             row.operator("wire_mesh.generate", text="Add Another Wire Mesh", icon="ADD")
         else:
             col.operator("wire_mesh.generate", text="Add Wire Mesh", icon="MOD_LATTICE")
+        if wire is None and not painting:
+            shown = preview.is_current(src, s)
+            row = layout.row()
+            row.operator("wire_mesh.preview", text="Hide Preview" if shown else "Preview Pattern",
+                         icon="HIDE_ON" if shown else "HIDE_OFF")
+            if preview.has_preview(src) and not shown:
+                layout.label(text="Preview shows older settings", icon="INFO")
 
         try:
             _draw_status(layout, s, wire, stale)
@@ -177,13 +185,19 @@ class WIREMESH_PT_pattern(_Sub, bpy.types.Panel):
         layout = self.setup()
         s = _context_info(context)[0]
         layout.prop(s, "pattern")
+        icon = swatch.icon_id(s)
+        if icon:
+            col = layout.column(align=True)
+            col.template_icon(icon_value=icon, scale=6.0)
+            col.label(text=f"{swatch.FIELD_MM:.0f} × {swatch.FIELD_MM:.0f} mm, true scale")
         if core.is_woven(s.pattern):
             col = layout.column(align=True)
-            col.prop(s, "cell_width", text="Warp Spacing (mm)")
-            col.prop(s, "cell_height", text="Weft Spacing (mm)")
+            welded = s.pattern == "WELDED"
+            col.prop(s, "cell_width", text="Line Wire Spacing (mm)" if welded else "Warp Spacing (mm)")
+            col.prop(s, "cell_height", text="Cross Wire Spacing (mm)" if welded else "Weft Spacing (mm)")
             col = layout.column(align=True)
-            col.prop(s, "rib_width", text="Warp Diameter (mm)")
-            col.prop(s, "weft_diameter", text="Weft Diameter (mm)")
+            col.prop(s, "rib_width", text="Line Wire Diameter (mm)" if welded else "Warp Diameter (mm)")
+            col.prop(s, "weft_diameter", text="Cross Wire Diameter (mm)" if welded else "Weft Diameter (mm)")
             if s.pattern == "STRANDED":
                 layout.prop(s, "strand_count")
             layout.prop(s, "wire_sides")
@@ -194,6 +208,8 @@ class WIREMESH_PT_pattern(_Sub, bpy.types.Panel):
             col = layout.column(align=True)
             col.prop(s, "rib_width", text="Rib Width (mm)")
             col.prop(s, "rib_depth", text="Depth (mm)")
+            if s.pattern == "DIAMOND":
+                layout.prop(s, "rib_tilt")
             col = layout.column(align=True)
             col.prop(s, "bevel_width", text="Bevel (mm)")
             if s.bevel_width > 0.0:

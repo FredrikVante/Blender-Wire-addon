@@ -402,7 +402,7 @@ def is_planar(faces):
     return bent <= 0.1 * (_area(faces) or 1.0)
 
 
-def split_parts(bm, up, wrap):
+def split_parts(bm, up, wrap, repeat=None, cups=False):
     """Split the region into parts that each get their own sheet.
 
     Returns a list of (kind, faces) with kind "RING" (wrapped around),
@@ -417,8 +417,16 @@ def split_parts(bm, up, wrap):
         if is_planar(comp):
             parts.append(("PLANE", comp))
             continue
-        if not wrap or not _faces_wrap(bm, comp, up):
+        if not wrap:
             parts.append(("SHEET", comp))
+            continue
+        if not _faces_wrap(bm, comp, up):
+            # A tray or tub in one piece (walls and floor joined). By default
+            # it is flattened as one sheet, like metal pressed into shape;
+            # with `cups` its walls are wrapped around and the floor gets its
+            # own straight pattern.
+            split = _split_cup(bm, comp, up, repeat) if cups else None
+            parts.extend(split if split else [("SHEET", comp)])
             continue
         floor = [f for f in comp if abs(f.normal.dot(up)) >= c]
         walls = [f for f in comp if abs(f.normal.dot(up)) < c]
@@ -434,6 +442,92 @@ def split_parts(bm, up, wrap):
         parts.append(("RING", main + [f for p in rest for f in p if not is_planar(p)]))
         for p in floor_pieces + [p for p in rest if is_planar(p)]:
             parts.append(("PLANE" if is_planar(p) else "SHEET", p))
+    return parts
+
+
+CUP_MAX_DISTORTION = 0.12  # share of wall area whose cells may be squashed 1.5:1
+
+
+_RING_CACHE = {}
+
+
+def ring_sheet_cached(bm, up, repeat):
+    """ring_sheet(), reused for the same walls and repeat (a Rebuild that
+    only changed other settings, or the trial wrap in _split_cup)."""
+    from .core import _bm_key
+    key = _bm_key(bm, tuple(round(c, 9) for c in up), round(repeat, 9))
+    hit = _RING_CACHE.get(key)
+    if hit is None:
+        hit = ring_sheet(bm, up, repeat)
+        if len(_RING_CACHE) >= 6:
+            _RING_CACHE.pop(next(iter(_RING_CACHE)))
+        _RING_CACHE[key] = hit
+    return hit
+
+
+def distortion(sheet, limit=1.5):
+    """Share of the surface (by area) whose cells come out squashed more
+    than `limit` to 1 in the sheet."""
+    bad = total = 0.0
+    for uv, pos in zip(sheet.tris_uv, sheet.tris_pos):
+        e1, e2 = pos[1] - pos[0], pos[2] - pos[0]
+        n = e1.cross(e2)
+        area = n.length / 2.0
+        if area < 1e-16:
+            continue
+        x = e1.normalized()
+        y = n.normalized().cross(x)
+        p11, p12, p21, p22 = e1.dot(x), e2.dot(x), e1.dot(y), e2.dot(y)
+        det = p11 * p22 - p12 * p21
+        if abs(det) < 1e-20:
+            continue
+        u11, u12 = uv[1].x - uv[0].x, uv[2].x - uv[0].x
+        u21, u22 = uv[1].y - uv[0].y, uv[2].y - uv[0].y
+        # J = U * P^-1; its singular values give the stretch either way.
+        j11 = (u11 * p22 - u12 * p21) / det
+        j12 = (-u11 * p12 + u12 * p11) / det
+        j21 = (u21 * p22 - u22 * p21) / det
+        j22 = (-u21 * p12 + u22 * p11) / det
+        a = j11 * j11 + j21 * j21
+        b = j11 * j12 + j21 * j22
+        c = j12 * j12 + j22 * j22
+        root = math.sqrt(max(0.0, (a - c) ** 2 / 4.0 + b * b))
+        s1 = math.sqrt(max(0.0, (a + c) / 2.0 + root))
+        s2 = math.sqrt(max(0.0, (a + c) / 2.0 - root))
+        total += area
+        if s1 > limit * max(s2, 1e-12):
+            bad += area
+    return bad / total if total else 0.0
+
+
+def _split_cup(bm, comp, up, repeat=None):
+    """Walls and floor of a one-piece tray, or None when it isn't one.
+
+    The walls are the largest piece of steep faces; they must go all the way
+    around. Everything else (the floor, with any ribs or embossing pressed
+    into it) is the floor."""
+    c = math.cos(FLOOR_ANGLE)
+    steep = [f for f in comp if abs(f.normal.dot(up)) < c]
+    if not steep:
+        return None
+    main = max(components(bm, steep), key=_area)
+    if _area(main) < 0.25 * _area(comp) or not _faces_wrap(bm, main, up):
+        return None
+    if repeat is not None:
+        # Tight corners on a tapered tub can twist a wrapped pattern; such a
+        # tub looks better flattened as one sheet.
+        part = sub_bmesh(bm, main)
+        try:
+            sheet, _ = ring_sheet_cached(part, up, repeat)
+            if distortion(sheet) > CUP_MAX_DISTORTION:
+                return None
+        finally:
+            part.free()
+    in_main = set(main)
+    rest = [f for f in comp if f not in in_main]
+    parts = [("RING", main)]
+    for p in components(bm, rest) if rest else []:
+        parts.append(("PLANE" if is_planar(p) else "SHEET", p))
     return parts
 
 

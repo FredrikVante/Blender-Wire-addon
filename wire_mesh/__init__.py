@@ -7,7 +7,7 @@
 if "core" in locals():
     import importlib
 
-    from . import core, weave, wrap, props, presets, previews, operators, ui
+    from . import core, weave, wrap, props, presets, previews, swatch, preview, operators, live, ui
 
     # Order matters: each module is reloaded after the ones it imports from.
     core = importlib.reload(core)
@@ -16,10 +16,13 @@ if "core" in locals():
     props = importlib.reload(props)
     presets = importlib.reload(presets)
     previews = importlib.reload(previews)
+    swatch = importlib.reload(swatch)
+    preview = importlib.reload(preview)
     operators = importlib.reload(operators)
+    live = importlib.reload(live)
     ui = importlib.reload(ui)
 else:
-    from . import core, weave, wrap, props, presets, previews, operators, ui
+    from . import core, weave, wrap, props, presets, previews, swatch, preview, operators, live, ui
 
 import bpy
 
@@ -27,14 +30,19 @@ import bpy
 def register():
     props.register()
     previews.register()
+    swatch.register()
     for cls in operators.classes + ui.classes:
         bpy.utils.register_class(cls)
     bpy.types.VIEW3D_MT_object.append(ui.menu_func)
+    live.register()
 
 
 def unregister():
+    live.unregister()
+    preview.unregister()
     bpy.types.VIEW3D_MT_object.remove(ui.menu_func)
     for cls in reversed(operators.classes + ui.classes):
         bpy.utils.unregister_class(cls)
+    swatch.unregister()
     previews.unregister()
     props.unregister()
