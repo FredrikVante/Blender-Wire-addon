@@ -131,6 +131,10 @@ class WireMeshSettings(bpy.types.PropertyGroup):
         description="Round the corners of every hole, like pressed expanded metal: the ribs "
                     "flow into each other in smooth curves instead of meeting at sharp angles. "
                     "Wide corners get a large radius, narrow ones a small one. 0 keeps them sharp")
+    corner_segments: IntProperty(
+        name="Rounding Segments", default=1, min=1, max=4,
+        description="Segments in each rounded corner. 1 is a single chamfer cut, the lightest; "
+                    "2 looks round at normal viewing distance; more is smoother but heavier")
     bevel_width: FloatProperty(
         name="Bevel", default=0.0, min=0.0, soft_max=0.5, precision=3,
         update=lambda self, context: _bevel_changed(self),
@@ -188,7 +192,7 @@ SETTING_FIELDS = (
     "region_mode", "material_name", "side_mode", "trim_top", "trim_axis", "trim_distance",
     "edge_style", "frame_radius", "frame_sides", "band_width", "band_thickness",
     "units", "unwrap_iterations", "merge_distance", "seam_gap", "hide_source", "preset_name",
-    "face_limit", "bevel_width", "bevel_segments", "rib_tilt", "corner_round",
+    "face_limit", "bevel_width", "bevel_segments", "rib_tilt", "corner_round", "corner_segments",
 )
 
 # Settings that don't change the built mesh.

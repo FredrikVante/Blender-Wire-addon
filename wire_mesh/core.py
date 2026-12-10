@@ -930,7 +930,7 @@ def _rotated_vectors(pattern, width, height, rotation):
 
 def build_lattice(sheet, pattern, width, height, rib_width, segments,
                   offset=(0.0, 0.0), max_faces=DEFAULT_FACE_LIMIT, detail=None,
-                  rotation=0.0, period=None, rounding=0.0):
+                  rotation=0.0, period=None, rounding=0.0, round_segments=2):
     """Return (flat_verts, quads, corner_flat) of the quad-only pattern
     covering the sheet. corner_flat holds every quad's corners in flat space
     (they differ from flat_verts across the seam of a periodic sheet).
@@ -966,7 +966,7 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
     ou, ov = offset
     hs, ht = ws / 2, wt / 2
     rounding = min(max(float(rounding), 0.0), 0.95)
-    fp = (2 if segments <= 3 else 3) if rounding > 0.0 else 0  # segments per fillet
+    fp = max(1, int(round_segments)) if rounding > 0.0 else 0  # segments per half fillet
     # Fillet tangent length in lattice units along each rib axis.
     lf_s = rounding * 0.5 * (1.0 - ws)
     lf_t = rounding * 0.5 * (1.0 - wt)
@@ -1843,7 +1843,8 @@ def _build_part(sheet, s, detail, woven, rotation, name, max_faces):
             sheet, s.pattern, s.cell_width, s.cell_height, s.rib_width,
             detail.max_segments, offset=(s.offset_x, s.offset_y), detail=detail,
             max_faces=max_faces, rotation=rotation, period=period,
-            rounding=getattr(s, "corner_round", 0.0) / 100.0)
+            rounding=getattr(s, "corner_round", 0.0) / 100.0,
+            round_segments=getattr(s, "corner_segments", 2))
     except WireError as exc:
         if "larger than the surface" in str(exc):
             return None  # a part too small for even one cell
