@@ -400,18 +400,19 @@ def check_0_7_features():
     reset()
     run_case("round_strands", make_tub(), preset="Expanded metal 6x4 mm")
     wire = bpy.context.active_object
-    wire.wire_mesh.strand_round = 100.0
+    flat_faces = len(wire.data.polygons)
+    wire.wire_mesh.strand_radius = 0.2
     wire.wire_mesh.strand_sides = 3
-    ev = wire.evaluated_get(bpy.context.evaluated_depsgraph_get())
-    me = ev.to_mesh()
+    stale = props_needs_rebuild(wire)  # strand rounding is part of the build now
+    bpy.ops.wire_mesh.rebuild()
     bm = bmesh.new()
-    bm.from_mesh(me)
+    bm.from_mesh(wire.data)
     nq = sum(1 for f in bm.faces if len(f.verts) != 4)
     bad = sum(1 for e in bm.edges if len(e.link_faces) != 2)
-    grown = len(bm.faces) > len(wire.data.polygons)
+    grown = len(bm.faces) > flat_faces
     bm.free()
-    ev.to_mesh_clear()
-    good = nq == 0 and bad == 0 and grown and not props_needs_rebuild(wire)
+    good = (nq == 0 and bad == 0 and grown and stale and not props_needs_rebuild(wire)
+            and not wire.modifiers)
     print(f"{'ok  ' if good else 'FAIL'} round_strands: {nq} non-quads, {bad} open edges, "
           f"grown {grown}, modifiers {[m.name for m in wire.modifiers]}")
     out.append(good)

@@ -13,7 +13,7 @@ PRESET_FIELDS = (
     "pattern", "cell_width", "cell_height", "rib_width", "rib_depth", "pattern_scale",
     "segments", "pattern_rotation", "mode", "trim_top", "trim_distance", "edge_style",
     "frame_radius", "frame_sides", "band_width", "band_thickness", "rib_tilt", "corner_round", "corner_segments", "strand_angle",
-    "strand_round", "strand_sides",
+    "strand_radius", "strand_sides",
     "weft_diameter", "strand_count", "wire_sides", "detail_mode", "segments_min",
     "segments_max", "detail_angle",
 )
@@ -30,11 +30,11 @@ BUILTIN = {
     "Rounded expanded metal 6x4 mm": dict(pattern="DIAMOND", cell_width=6.0, cell_height=4.0,
                                           rib_width=0.6, rib_depth=0.5, segments=3,
                                           rib_tilt=TILT, corner_round=45.0, corner_segments=1,
-                                          strand_round=100.0, strand_sides=2),
+                                          strand_radius=0.2, strand_sides=2),
     "Rounded diamond 6x8.5 mm": dict(pattern="DIAMOND", cell_width=6.0, cell_height=8.5,
                                      rib_width=0.7, rib_depth=0.6, segments=3,
                                      rib_tilt=TILT, corner_round=45.0, corner_segments=1,
-                                     strand_round=100.0, strand_sides=2),
+                                     strand_radius=0.25, strand_sides=2),
     "Diamond 10x20 mm": dict(pattern="DIAMOND", cell_width=10.0, cell_height=20.0,
                              rib_width=2.0, rib_depth=1.0, segments=3, rib_tilt=TILT),
     "Long hexagon 5 mm": dict(pattern="HEXAGON", cell_width=21.5, cell_height=5.0,
@@ -163,24 +163,43 @@ def _file_for(name):
     return os.path.join(preset_dir(), safe + ".json")
 
 
+_user_cache = (None, {})
+
+
 def user_presets():
-    out = {}
+    """User presets from the preset folder. The panel asks for these many
+    times per redraw, so the files are only read again when they change."""
+    global _user_cache
     folder = preset_dir()
-    for fn in sorted(os.listdir(folder)):
-        if not fn.endswith(".json"):
-            continue
+    try:
+        stamp = tuple(sorted((e.name, e.stat().st_mtime_ns, e.stat().st_size)
+                             for e in os.scandir(folder) if e.name.endswith(".json")))
+    except OSError:
+        return {}
+    if stamp == _user_cache[0]:
+        return dict(_user_cache[1])
+    out = {}
+    for fn, _mtime, _size in stamp:
         try:
             with open(os.path.join(folder, fn), encoding="utf-8") as fh:
                 data = json.load(fh)
             out[data.get("name", fn[:-5])] = data.get("values", {})
         except (OSError, ValueError):
             continue
-    return out
+    _user_cache = (stamp, out)
+    return dict(out)
 
 
 def apply(settings, values, name=None):
     if name is not None and hasattr(settings, "preset_name"):
         settings.preset_name = name
+    values = dict(values)
+    if "strand_round" in values and "strand_radius" not in values:
+        # Presets saved before 0.8.1 gave strand rounding as a percentage of
+        # half the thinner side of the rib.
+        rib, depth = values.get("rib_width", 0.6), values.get("rib_depth", 0.5)
+        values["strand_radius"] = (values.pop("strand_round") / 100.0
+                                   * 0.5 * min(rib, depth) * 0.95)
     for key, value in values.items():
         if key in PRESET_FIELDS and hasattr(settings, key):
             try:

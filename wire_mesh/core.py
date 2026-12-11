@@ -1447,14 +1447,45 @@ def rib_lift(flat_verts, pattern, width, height, rib_width, offset=(0.0, 0.0),
     return out
 
 
+def _cross2(a, b, c):
+    """Turn at b going a -> b -> c: positive for a left (convex) turn."""
+    return (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+
+
+def _round_profile(depth, radius, sides):
+    """(inset, height) points across a strand's side, from the bottom face's
+    edge to the top face's edge: a quarter circle at the bottom, a straight
+    wall, and a quarter circle at the top."""
+    if radius <= 0.0:
+        return [(0.0, 0.0), (0.0, depth)]
+    radius = min(radius, depth / 2)
+    sides = max(1, int(sides))
+    pts = []
+    for j in range(sides + 1):
+        b = math.pi / 2 * j / sides
+        pts.append((radius - radius * math.sin(b), radius - radius * math.cos(b)))
+    if depth - 2 * radius > depth * 1e-3:
+        pts.append((0.0, depth - radius))
+    for j in range(1, sides + 1):
+        g = math.pi / 2 * j / sides
+        pts.append((radius - radius * math.cos(g), depth - radius + radius * math.sin(g)))
+    return pts
+
+
 def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
-                      name="Wire Mesh", corner_flat=None, lift=None):
+                      name="Wire Mesh", corner_flat=None, lift=None,
+                      round_radius=0.0, round_sides=2):
     """Map flat vertices onto the surface and extrude them to a closed solid.
 
     `offset` is the distance of the bottom face from the surface along the
     normal (use -depth/2 to centre the ribs on the surface). `corner_flat`
     gives each quad's corners in flat space when they differ from
     `flat_verts` (across the seam of a periodic sheet).
+
+    With `round_radius`, the strands' outer edges are rounded in the mesh
+    itself: border vertices of the top and bottom faces move inward by the
+    radius, and the side wall becomes quarter circles of `round_sides`
+    segments joined by a straight part.
     """
     if corner_flat is None:
         corner_flat = [[flat_verts[x] for x in q] for q in quads]
@@ -1471,15 +1502,6 @@ def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
             oriented_flat.append(list(reversed(ps)))
     quads = oriented
 
-    bottom, top = [], []
-    for i, (u, v) in enumerate(flat_verts):
-        p, n = sheet.to_surface(u, v)
-        o = offset + (lift[i] if lift is not None else 0.0)
-        bottom.append(p + n * o)
-        top.append(p + n * (o + depth))
-    nv = len(flat_verts)
-    verts = bottom + top
-
     # Boundary edges of the flat quad mesh get side walls.
     edge_count = {}
     for q in quads:
@@ -1487,6 +1509,124 @@ def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
             a, b = q[k], q[(k + 1) % 4]
             key = (a, b) if a < b else (b, a)
             edge_count[key] = edge_count.get(key, 0) + 1
+
+    profile = _round_profile(depth, round_radius, round_sides)
+    inward = {}
+    if len(profile) > 2:
+        # Inward direction of every border vertex in flat space: the sum of
+        # its border edges' inward normals (quads wind counter-clockwise, so
+        # the solid is on the left), lengthened at corners like a miter.
+        normals = {}
+        for q, ps in zip(quads, oriented_flat):
+            for k in range(4):
+                a, b = q[k], q[(k + 1) % 4]
+                key = (a, b) if a < b else (b, a)
+                if edge_count[key] != 1:
+                    continue
+                dx, dy = ps[(k + 1) % 4][0] - ps[k][0], ps[(k + 1) % 4][1] - ps[k][1]
+                ln = math.hypot(dx, dy)
+                if ln <= 0.0:
+                    continue
+                nrm = (-dy / ln, dx / ln)
+                for vtx in (a, b):
+                    normals.setdefault(vtx, []).append(nrm)
+        for vtx, ns in normals.items():
+            sx = sum(x for x, _ in ns)
+            sy = sum(y for _, y in ns)
+            ln = math.hypot(sx, sy)
+            if ln < 1e-9:
+                # A spike: no inward side. It still gets its rings, unmoved,
+                # so the side wall stays closed.
+                inward[vtx] = (0.0, 0.0)
+                continue
+            dx, dy = sx / ln, sy / ln
+            cos_half = min(dx * x + dy * y for x, y in ns)
+            scale = 1.0 / max(cos_half, 0.5)  # at most twice as far at sharp corners
+            inward[vtx] = (dx * scale, dy * scale)
+        # Where the mesh is narrower than the rounding (node tips, rounded
+        # hole corners), shorten that vertex's inset so it stops short of the
+        # next row of vertices instead of folding over it.
+        radius_in = profile[0][0]
+        for (a, b), c in edge_count.items():
+            if c == 1:
+                continue
+            for i, j in ((a, b), (b, a)):
+                d = inward.get(i)
+                if d is None:
+                    continue
+                pi, pj = flat_verts[i], flat_verts[j]
+                ln = math.hypot(*d)
+                if ln == 0.0:
+                    continue
+                reach = ((pj[0] - pi[0]) * d[0] + (pj[1] - pi[1]) * d[1]) / ln
+                if reach <= 0.0:
+                    continue
+                room = reach * (0.45 if j in inward else 0.8)
+                if room < radius_in * ln:
+                    k = room / (radius_in * ln)
+                    inward[i] = (d[0] * k, d[1] * k)
+        # Then make sure no face turns over: halve the insets of any face that
+        # would turn over or all but vanish, a few rounds at most.
+        touched = [qi for qi, q in enumerate(quads) if any(x in inward for x in q)]
+        for _ in range(6):
+            shrink = set()
+            for qi in touched:
+                q, ps = quads[qi], oriented_flat[qi]
+                moved = []
+                for x, p0 in zip(q, ps):
+                    d = inward.get(x)
+                    moved.append((p0[0] + d[0] * radius_in, p0[1] + d[1] * radius_in)
+                                 if d is not None else p0)
+                before = sum(ps[k][0] * ps[(k + 1) % 4][1] - ps[(k + 1) % 4][0] * ps[k][1]
+                             for k in range(4))
+                after = sum(moved[k][0] * moved[(k + 1) % 4][1]
+                            - moved[(k + 1) % 4][0] * moved[k][1] for k in range(4))
+                if after < 0.05 * before or any(
+                        _cross2(moved[k - 1], moved[k], moved[(k + 1) % 4]) <= 0.0
+                        and _cross2(ps[k - 1], ps[k], ps[(k + 1) % 4]) > 0.0
+                        for k in range(4)):
+                    shrink.update(x for x in q if x in inward)
+            if not shrink:
+                break
+            for x in shrink:
+                d = inward[x]
+                inward[x] = (d[0] * 0.5, d[1] * 0.5)
+
+    def place(i, inset, height):
+        u, v = flat_verts[i]
+        d = inward.get(i)
+        if d is not None and inset > 0.0:
+            u, v = u + d[0] * inset, v + d[1] * inset
+        p, n = sheet.to_surface(u, v)
+        o = offset + (lift[i] if lift is not None else 0.0)
+        return p + n * (o + height)
+
+    bottom, top = [], []
+    r_face = profile[0][0]
+    for i in range(len(flat_verts)):
+        bottom.append(place(i, r_face, 0.0))
+        top.append(place(i, r_face, depth))
+    nv = len(flat_verts)
+    verts = bottom + top
+    # Extra rings of the rounded side wall, for border vertices only.
+    rings = [None]
+    for inset, height in profile[1:-1]:
+        ring = {}
+        for i in inward:
+            ring[i] = len(verts)
+            verts.append(place(i, inset, height))
+        rings.append(ring)
+    rings.append(None)
+    heights = [0.0]
+    for j in range(1, len(profile)):
+        heights.append(heights[-1] + math.dist(profile[j - 1], profile[j]))
+
+    def ring_index(j, i):
+        if j == 0:
+            return i
+        if j == len(profile) - 1:
+            return nv + i
+        return rings[j].get(i, i if profile[j][1] < depth / 2 else nv + i)
 
     faces, face_uv = [], []
     for q, ps in zip(quads, oriented_flat):
@@ -1498,11 +1638,16 @@ def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
             a, b = q[k], q[(k + 1) % 4]
             key = (a, b) if a < b else (b, a)
             if edge_count[key] == 1:
-                faces.append((a, b, nv + b, nv + a))               # side
                 ua, ub = ps[k], ps[(k + 1) % 4]
                 length = math.hypot(ub[0] - ua[0], ub[1] - ua[1])
-                face_uv.append([(0.0, 0.0), (length, 0.0),
-                                (length, depth), (0.0, depth)])
+                for j in range(len(profile) - 1):                  # side
+                    a0, b0 = ring_index(j, a), ring_index(j, b)
+                    a1, b1 = ring_index(j + 1, a), ring_index(j + 1, b)
+                    if len({a0, b0, b1, a1}) < 4:
+                        continue
+                    faces.append((a0, b0, b1, a1))
+                    face_uv.append([(0.0, heights[j]), (length, heights[j]),
+                                    (length, heights[j + 1]), (0.0, heights[j + 1])])
 
     # Make the top faces point away from the surface: a vote over a spread
     # of quads, so one odd quad (on a seam or a fold) can't turn it inside out.
@@ -1525,7 +1670,7 @@ def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
     uv.data.foreach_set("uv", flat_uv)
     fix_uv_mirroring(me)
     me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
-    me.set_sharp_from_angle(angle=math.radians(40.0))
+    me.set_sharp_from_angle(angle=math.radians(40.0 if len(profile) <= 2 else 60.0))
     me.validate(clean_customdata=False)
     me.update()
     return me
@@ -1560,16 +1705,10 @@ def apply_bevel(wire):
     mod = wire.modifiers.get(BEVEL_MODIFIER)
     src = s.source
     upm = units_per_mm(src, getattr(s, "units", "AUTO"))[0] if src is not None else 0.001
-    rounding = getattr(s, "strand_round", 0.0) / 100.0
-    if rounding > 0.0:
-        # Rounded strands: 100% rounds the full half of the thinner side,
-        # so the strand's cross-section becomes an oval like a wire.
-        rib = s.rib_width * getattr(s, "pattern_scale", 100.0) / 100.0
-        width_mm = rounding * 0.5 * min(rib, s.rib_depth)
-        segments = getattr(s, "strand_sides", 2)
-    else:
-        width_mm = s.bevel_width
-        segments = s.bevel_segments
+    # Strand rounding is built into the mesh now; this modifier is only for
+    # the older Bevel setting, still honoured in files that use it.
+    width_mm = s.bevel_width
+    segments = s.bevel_segments
     if (width_mm <= 0.0 or is_woven(s.pattern) or wire.data is None
             or BEVEL_ATTR not in wire.data.attributes):
         if mod is not None:
@@ -1742,7 +1881,7 @@ class _Scaled:
     MM_FIELDS = ("seam_gap", "cell_width", "cell_height", "rib_width", "rib_depth",
                  "surface_gap", "frame_radius", "merge_distance", "band_width",
                  "band_thickness", "trim_distance", "offset_x", "offset_y",
-                 "weft_diameter")
+                 "weft_diameter", "strand_radius")
     SCALED_FIELDS = ("cell_width", "cell_height", "rib_width", "weft_diameter")
 
     def __init__(self, settings, upm):
@@ -1927,8 +2066,16 @@ def _build_part(sheet, s, detail, woven, rotation, name, max_faces):
     if s.pattern in ("DIAMOND", "HEXAGON") and getattr(s, "rib_tilt", 0.0) > 0.0:
         lift = rib_lift(flat_verts, s.pattern, s.cell_width, s.cell_height, s.rib_width,
                         offset=(s.offset_x, s.offset_y), rotation=rotation, tilt=s.rib_tilt)
+    radius = min(getattr(s, "strand_radius", 0.0), max_strand_radius(s.rib_width, s.rib_depth))
     return wrap_and_solidify(sheet, flat_verts, quads, s.rib_depth, offset,
-                             name=name, corner_flat=corners, lift=lift)
+                             name=name, corner_flat=corners, lift=lift,
+                             round_radius=radius, round_sides=getattr(s, "strand_sides", 2))
+
+
+def max_strand_radius(rib_width, rib_depth):
+    """Largest strand rounding that still leaves the strand a clean solid:
+    a little under half the thinner side, so the two rounds don't touch."""
+    return 0.45 * min(rib_width, rib_depth)
 
 
 def _build_edge(sheet, part, s, name):

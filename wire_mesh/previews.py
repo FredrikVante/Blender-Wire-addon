@@ -40,14 +40,22 @@ def current_category(context):
     return presets.category_of(values) if values else cats[0]
 
 
-def _category_items(self, context):
-    global _cat_items
-    _cat_items = [(str(i), c, f"Show the '{c}' presets", i)
-                  for i, c in enumerate(presets.categories())]
-    return _cat_items
-
-
 _cat_items = []
+_cat_key = None
+_gallery_key = None
+
+
+def _category_items(self, context):
+    # Blender keeps pointers into the strings of the list returned here while
+    # it draws the tabs, and calls this again for each tab. A fresh list every
+    # call frees the strings the other tabs still use, so the last tab
+    # flickered or showed garbage. Hand back the same list until it changes.
+    global _cat_items, _cat_key
+    cats = tuple(presets.categories())
+    if cats != _cat_key:
+        _cat_key = cats
+        _cat_items = [(str(i), c, f"Show the '{c}' presets", i) for i, c in enumerate(cats)]
+    return _cat_items
 
 
 def _category_get(self):
@@ -65,19 +73,22 @@ def _category_set(self, value):
 def _gallery_items(self, context):
     """Presets of the current category. Values are global positions, so they
     stay the same whichever category is shown."""
-    global _items
+    global _items, _gallery_key
     cat = current_category(context)
     pattern = target_settings(context).pattern
     base = presets.PATTERN_THUMB.get(pattern)
     none_icon = icon_id(base, presets.BUILTIN[base]) if base else 0
-    items = [("NONE", "Custom", "Your own settings, not one of the presets below",
-              none_icon or "PRESET", 0)]
-    for i, (name, values) in enumerate(presets.all_presets().items(), start=1):
-        if presets.category_of(values) == cat:
-            items.append((str(i), name, f"Apply the '{name}' preset",
-                          icon_id(name, values), i))
-    _items = items
-    return items
+    entries = tuple((i, name, icon_id(name, values))
+                    for i, (name, values) in enumerate(presets.all_presets().items(), start=1)
+                    if presets.category_of(values) == cat)
+    key = (cat, none_icon, entries)
+    if key != _gallery_key:  # same list while nothing changes (see _category_items)
+        _gallery_key = key
+        _items = [("NONE", "Custom", "Your own settings, not one of the presets below",
+                   none_icon or "PRESET", 0)]
+        _items += [(str(i), name, f"Apply the '{name}' preset", icon, i)
+                   for i, name, icon in entries]
+    return _items
 
 
 def _gallery_get(self):

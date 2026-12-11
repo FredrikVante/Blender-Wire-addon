@@ -216,9 +216,13 @@ class WIREMESH_PT_pattern(_Sub, bpy.types.Panel):
             if s.pattern in ("DIAMOND", "HEXAGON"):
                 layout.prop(s, "rib_tilt")
             col = layout.column(align=True)
-            col.prop(s, "strand_round")
-            if s.strand_round > 0.0:
+            col.prop(s, "strand_radius", text="Strand Rounding (mm)")
+            if s.strand_radius > 0.0:
                 col.prop(s, "strand_sides")
+                most = core.max_strand_radius(s.rib_width * s.pattern_scale / 100.0,
+                                              s.rib_depth)
+                if s.strand_radius > most:
+                    col.label(text=f"Capped at {most:.2f} mm (fully round)", icon="INFO")
         layout.prop(s, "pattern_scale")
         layout.prop(s, "pattern_rotation")
         col = layout.column(align=True)
