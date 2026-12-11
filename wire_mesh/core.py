@@ -1461,7 +1461,8 @@ def wrap_and_solidify(sheet, flat_verts, quads, depth, offset, uv_scale=1.0,
 
     me = bpy.data.meshes.new(name)
     me.from_pydata([tuple(v) for v in verts], [], faces)
-    _mark_bevel_edges(me, [(nv + a, nv + b) for (a, b), c in edge_count.items() if c == 1])
+    _mark_bevel_edges(me, [e for (a, b), c in edge_count.items() if c == 1
+                           for e in ((nv + a, nv + b), (a, b))])
     uv = me.uv_layers.new(name="UVMap")
     flat_uv = [c / uv_scale for f in face_uv for p in f for c in p]
     uv.data.foreach_set("uv", flat_uv)
@@ -1478,8 +1479,8 @@ BEVEL_MODIFIER = "Wire Bevel"
 
 
 def _mark_bevel_edges(me, edges):
-    """Give the rib top's outer edges a bevel weight of 1, so a Bevel
-    modifier limited to weights rounds only those (always quads)."""
+    """Give the ribs' outer edges (top and bottom) a bevel weight of 1, so a
+    Bevel modifier limited to weights rounds only those (always quads)."""
     if not edges:
         return
     want = {(a, b) if a < b else (b, a) for a, b in edges}
@@ -1500,7 +1501,20 @@ def apply_bevel(wire):
     Cheap, so it runs live while the Bevel values change."""
     s = wire.wire_mesh
     mod = wire.modifiers.get(BEVEL_MODIFIER)
-    if s.bevel_width <= 0.0 or wire.data is None or BEVEL_ATTR not in wire.data.attributes:
+    src = s.source
+    upm = units_per_mm(src, getattr(s, "units", "AUTO"))[0] if src is not None else 0.001
+    rounding = getattr(s, "strand_round", 0.0) / 100.0
+    if rounding > 0.0:
+        # Rounded strands: 100% rounds the full half of the thinner side,
+        # so the strand's cross-section becomes an oval like a wire.
+        rib = s.rib_width * getattr(s, "pattern_scale", 100.0) / 100.0
+        width_mm = rounding * 0.5 * min(rib, s.rib_depth)
+        segments = getattr(s, "strand_sides", 2)
+    else:
+        width_mm = s.bevel_width
+        segments = s.bevel_segments
+    if (width_mm <= 0.0 or is_woven(s.pattern) or wire.data is None
+            or BEVEL_ATTR not in wire.data.attributes):
         if mod is not None:
             wire.modifiers.remove(mod)
         return
@@ -1509,10 +1523,8 @@ def apply_bevel(wire):
         mod.limit_method = "WEIGHT"
         mod.miter_outer = "MITER_ARC"
         mod.use_clamp_overlap = True
-    src = s.source
-    upm = units_per_mm(src, getattr(s, "units", "AUTO"))[0] if src is not None else 0.001
-    mod.width = s.bevel_width * upm
-    mod.segments = s.bevel_segments
+    mod.width = width_mm * upm * 0.999  # a hair under half, so opposite rounds don't meet
+    mod.segments = segments
 
 
 def fix_uv_mirroring(me):

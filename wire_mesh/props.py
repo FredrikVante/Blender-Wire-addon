@@ -135,6 +135,16 @@ class WireMeshSettings(bpy.types.PropertyGroup):
         name="Rounding Segments", default=1, min=1, max=4,
         description="Segments in each rounded corner. 1 is a single chamfer cut, the lightest; "
                     "2 looks round at normal viewing distance; more is smoother but heavier")
+    strand_round: FloatProperty(
+        name="Round Strands", default=0.0, min=0.0, max=100.0, subtype="PERCENTAGE",
+        update=lambda self, context: _bevel_changed(self),
+        description="Round the strands' edges, top and bottom, so they look like formed metal "
+                    "instead of a sharp cut. 100% makes the cross-section fully round. "
+                    "Changes show right away, without a rebuild")
+    strand_sides: IntProperty(
+        name="Rounding Sides", default=2, min=1, max=6,
+        update=lambda self, context: _bevel_changed(self),
+        description="Segments in each rounded strand edge: more is smoother but heavier")
     bevel_width: FloatProperty(
         name="Bevel", default=0.0, min=0.0, soft_max=0.5, precision=3,
         update=lambda self, context: _bevel_changed(self),
@@ -193,10 +203,12 @@ SETTING_FIELDS = (
     "edge_style", "frame_radius", "frame_sides", "band_width", "band_thickness",
     "units", "unwrap_iterations", "merge_distance", "seam_gap", "hide_source", "preset_name",
     "face_limit", "bevel_width", "bevel_segments", "rib_tilt", "corner_round", "corner_segments",
+    "strand_round", "strand_sides",
 )
 
 # Settings that don't change the built mesh.
-_NOT_BUILT = {"preset_name", "hide_source", "bevel_width", "bevel_segments"}
+_NOT_BUILT = {"preset_name", "hide_source", "bevel_width", "bevel_segments",
+              "strand_round", "strand_sides"}
 
 
 def _bevel_changed(s):

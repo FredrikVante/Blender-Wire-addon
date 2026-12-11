@@ -214,9 +214,9 @@ class WIREMESH_PT_pattern(_Sub, bpy.types.Panel):
             if s.pattern == "DIAMOND":
                 layout.prop(s, "rib_tilt")
             col = layout.column(align=True)
-            col.prop(s, "bevel_width", text="Bevel (mm)")
-            if s.bevel_width > 0.0:
-                col.prop(s, "bevel_segments", text="Segments")
+            col.prop(s, "strand_round")
+            if s.strand_round > 0.0:
+                col.prop(s, "strand_sides")
         layout.prop(s, "pattern_scale")
         layout.prop(s, "pattern_rotation")
         col = layout.column(align=True)
