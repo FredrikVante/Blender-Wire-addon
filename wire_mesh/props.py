@@ -126,6 +126,12 @@ class WireMeshSettings(bpy.types.PropertyGroup):
         name="Rib Tilt", default=0.0, min=0.0, max=math.radians(45.0), subtype="ANGLE",
         description="Tilt every strand of a diamond pattern like real expanded metal, "
                     "whose strands are turned so they catch the light. 0 keeps them flat")
+    strand_angle: FloatProperty(
+        name="Strand Angle", default=math.radians(45.0), min=math.radians(10.0),
+        max=math.radians(80.0), subtype="ANGLE",
+        description="Hexagon pattern: angle of the slanted strands to the long axis. "
+                    "45 degrees gives the usual 135 degree hole corners. Steeper strands give "
+                    "shorter straight bonds")
     corner_round: FloatProperty(
         name="Corner Rounding", default=0.0, min=0.0, max=95.0, subtype="PERCENTAGE",
         description="Round the corners of every hole, like pressed expanded metal: the ribs "
@@ -202,7 +208,7 @@ SETTING_FIELDS = (
     "region_mode", "material_name", "side_mode", "trim_top", "trim_axis", "trim_distance",
     "edge_style", "frame_radius", "frame_sides", "band_width", "band_thickness",
     "units", "unwrap_iterations", "merge_distance", "seam_gap", "hide_source", "preset_name",
-    "face_limit", "bevel_width", "bevel_segments", "rib_tilt", "corner_round", "corner_segments",
+    "face_limit", "bevel_width", "bevel_segments", "rib_tilt", "corner_round", "corner_segments", "strand_angle",
     "strand_round", "strand_sides",
 )
 

@@ -211,7 +211,9 @@ class WIREMESH_PT_pattern(_Sub, bpy.types.Panel):
             layout.prop(s, "corner_round")
             if s.corner_round > 0.0:
                 layout.prop(s, "corner_segments")
-            if s.pattern == "DIAMOND":
+            if s.pattern == "HEXAGON":
+                layout.prop(s, "strand_angle")
+            if s.pattern in ("DIAMOND", "HEXAGON"):
                 layout.prop(s, "rib_tilt")
             col = layout.column(align=True)
             col.prop(s, "strand_round")

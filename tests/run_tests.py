@@ -421,6 +421,12 @@ def check_0_7_features():
     reset()
     out.append(run_case("rounded_wrap", make_lapped_bin(),
                         preset="Rounded expanded metal 6x4 mm"))
+
+    # Hexagons (bonds split the node corners) across a wrap seam, also with
+    # rounding on the tips.
+    reset()
+    out.append(run_case("hexagon_wrap", make_lapped_bin(), preset="Hexagon 7.6x4.5 mm",
+                        corner_round=40.0))
     return out
 
 

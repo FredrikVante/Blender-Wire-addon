@@ -805,6 +805,9 @@ def _chain_edges(edges):
 PATTERNS = (
     ("DIAMOND", "Diamond (expanded metal)",
      "Diamond cells; width and height are the two diagonals"),
+    ("HEXAGON", "Hexagon (expanded metal)",
+     "Hexagonal holes: a diamond whose nodes are stretched into straight bonds. Width and "
+     "height are the long and short pitch; Strand Angle sets how long the bonds are"),
     ("SQUARE", "Square grid", "Rectangular cells; width and height are the cell sides"),
     ("PLAIN_WEAVE", "Plain weave", "Round wires, each going over one and under one"),
     ("TWILL_WEAVE", "Twill weave", "Over two, under two, shifted one wire per row (diagonal look)"),
@@ -829,6 +832,15 @@ def pattern_vectors(pattern, width, height):
     if pattern == "SQUARE":
         return Vector((width, 0.0)), Vector((0.0, height))
     return Vector((width / 2, height / 2)), Vector((width / 2, -height / 2))
+
+
+def hex_bond(width, height, angle):
+    """Bond length of hexagonal expanded metal with pitches `width` (long)
+    and `height` (short) whose strands run at `angle` to the long axis.
+    0 when the strands can't be that steep (a plain diamond)."""
+    if angle <= 0.0:
+        return 0.0
+    return max(0.0, width / 2 - (height / 2) / math.tan(angle))
 
 
 def _angle(n0, n1):
@@ -930,7 +942,8 @@ def _rotated_vectors(pattern, width, height, rotation):
 
 def build_lattice(sheet, pattern, width, height, rib_width, segments,
                   offset=(0.0, 0.0), max_faces=DEFAULT_FACE_LIMIT, detail=None,
-                  rotation=0.0, period=None, rounding=0.0, round_segments=2):
+                  rotation=0.0, period=None, rounding=0.0, round_segments=2,
+                  hex_angle=0.0):
     """Return (flat_verts, quads, corner_flat) of the quad-only pattern
     covering the sheet. corner_flat holds every quad's corners in flat space
     (they differ from flat_verts across the seam of a periodic sheet).
@@ -954,6 +967,12 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
     obtuse corners a large radius and sharp corners a small one, as on
     pressed expanded metal. The fillet's part of each rib gets its own
     segments, so the patches join the ribs without T-junctions.
+
+    With `hex_angle`, every node is stretched into a straight bar (a bond)
+    along the cell's long diagonal, just long enough that the strands run at
+    that angle to it, turning diamond holes into hexagons (hexagonal
+    expanded metal). The node is then two quads, and its top and bottom
+    corners split in two.
     """
     a, b = _rotated_vectors(pattern, width, height, rotation)
     det = a.x * b.y - a.y * b.x
@@ -971,20 +990,33 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
     lf_s = rounding * 0.5 * (1.0 - ws)
     lf_t = rounding * 0.5 * (1.0 - wt)
     # Same length in flat units on both ribs, so arcs are true circles.
-    lf_uv = min(lf_s * a.length, lf_t * b.length)
-    lf_s, lf_t = lf_uv / a.length, lf_uv / b.length
+    # Half the bond, in lattice units along (1, 1) (the long diagonal a + b):
+    # a strand then runs (1 - ws - 4 sig) * L/2 along and (1 - ws) * S/2
+    # across, so its angle sets sig.
+    sig = 0.0
+    if hex_angle > 0.0:
+        long_, short_ = (a + b).length, (a - b).length
+        sig = max(0.0, (1.0 - ws) * (1.0 - short_ / (long_ * math.tan(hex_angle))) / 4.0)
+    # Free rib length in flat units, between the node corners it joins.
+    rib_s = ((1.0 - ws - 2 * sig) * a - (2 * sig) * b).length if sig else (1.0 - ws) * a.length
+    rib_t = ((1.0 - wt - 2 * sig) * b - (2 * sig) * a).length if sig else (1.0 - wt) * b.length
+    if sig and (1.0 - ws - 2 * sig <= 0.05 or 1.0 - wt - 2 * sig <= 0.05):
+        raise WireError("The bond is too long for the cell size: use a steeper strand angle "
+                        "or a narrower cell")
+    lf_uv = min(lf_s * a.length, lf_t * b.length, rounding * 0.5 * min(rib_s, rib_t))
+    frac_s = lf_uv / max(rib_s, 1e-12)
+    frac_t = lf_uv / max(rib_t, 1e-12)
 
-    def rail_f(i, n, free, lf):
-        """Distance along a rib (lattice units from the node edge) of rail
-        point i of n + 2 * fp."""
+    def rail_f(i, n, lf):
+        """Fraction along a rib of rail point i of n + 2 * fp."""
         if not fp:
-            return free * i / n
+            return i / n
         total = n + 2 * fp
         if i <= fp:
             return lf * i / fp
         if i >= total - fp:
-            return free - lf * (total - i) / fp
-        return lf + (free - 2 * lf) * (i - fp) / n
+            return 1.0 - lf * (total - i) / fp
+        return lf + (1.0 - 2 * lf) * (i - fp) / n
 
     def to_st(u, v):
         u, v = u - ou, v - ov
@@ -1039,18 +1071,37 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
             inside_cache[key] = r
         return r
 
-    def node_corner(k, m, ds, dt):
-        """(key, raw lattice coords) of one corner of node (k, m)."""
+    def node_corner(k, m, ds, dt, axis=None):
+        """(key, raw lattice coords) of one corner of node (k, m). With a
+        bond, the left (0, 0) and right (1, 1) corners move out along the
+        bar, and the top (1, 0) and bottom (0, 1) corners split into a
+        left and a right copy; `axis` (the rib asking) picks the copy."""
         raw = (k + (hs if ds else -hs), m + (ht if dt else -ht))
+        tag = ()
+        if sig:
+            if ds == dt:
+                d = sig if ds else -sig
+            else:
+                # Ribs along s leave the top at its right end and reach the
+                # bottom at its left end; ribs along t do the opposite.
+                right = (axis == 0) == (ds == 1)
+                d = sig if right else -sig
+                tag = ("R" if right else "L",)
+            raw = (raw[0] + d, raw[1] + d)
         (kc, mc), j = canon(k, m)
-        key = ("n", kc, mc, ds, dt)
+        key = ("n", kc, mc, ds, dt) + tag
         if key not in st:
             st[key] = (raw[0] - j * dk, raw[1] - j * dm)
         return key, raw
 
     def node_quad(k, m):
-        return [node_corner(k, m, 0, 0), node_corner(k, m, 1, 0),
-                node_corner(k, m, 1, 1), node_corner(k, m, 0, 1)]
+        if not sig:
+            return [[node_corner(k, m, 0, 0), node_corner(k, m, 1, 0),
+                     node_corner(k, m, 1, 1), node_corner(k, m, 0, 1)]]
+        left, right = node_corner(k, m, 0, 0), node_corner(k, m, 1, 1)
+        tl, tr = node_corner(k, m, 1, 0, axis=1), node_corner(k, m, 1, 0, axis=0)
+        bl, br = node_corner(k, m, 0, 1, axis=0), node_corner(k, m, 0, 1, axis=1)
+        return [[left, tl, br, bl], [tl, tr, right, br]]
 
     def _fillet_patch(k, m, ds, dt):
         """Quads filling the hole corner of node (k, m) in quadrant (ds, dt):
@@ -1137,21 +1188,25 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
                 total = n + 2 * fp
                 for side in (0, 1):
                     rail = []
+                    rail_ends_raw = (
+                        (node_corner(k, m, 1, side, axis) if axis == 0
+                         else node_corner(k, m, side, 1, axis))[1],
+                        (node_corner(k1, m1, 0, side, axis) if axis == 0
+                         else node_corner(k1, m1, side, 0, axis))[1])
                     for i in range(total + 1):
                         if i == 0:
-                            corner = (node_corner(k, m, 1, side) if axis == 0
-                                      else node_corner(k, m, side, 1))
+                            corner = (node_corner(k, m, 1, side, axis) if axis == 0
+                                      else node_corner(k, m, side, 1, axis))
                         elif i == total:
-                            corner = (node_corner(k1, m1, 0, side) if axis == 0
-                                      else node_corner(k1, m1, side, 0))
+                            corner = (node_corner(k1, m1, 0, side, axis) if axis == 0
+                                      else node_corner(k1, m1, side, 0, axis))
                         else:
                             key = ("r", axis, k, m, i, side)
-                            if axis == 0:
-                                f = rail_f(i, n, 1.0 - ws, lf_s)
-                                raw = (k + hs + f, m + (ht if side else -ht))
-                            else:
-                                f = rail_f(i, n, 1.0 - wt, lf_t)
-                                raw = (k + (hs if side else -hs), m + ht + f)
+                            f = rail_f(i, n, frac_s if axis == 0 else frac_t)
+                            r0_ = rail_ends_raw[0]
+                            r1_ = rail_ends_raw[1]
+                            raw = (r0_[0] + (r1_[0] - r0_[0]) * f,
+                                   r0_[1] + (r1_[1] - r0_[1]) * f)
                             st[key] = raw
                             corner = (key, raw)
                         rail.append(corner)
@@ -1171,18 +1226,20 @@ def build_lattice(sheet, pattern, width, height, rib_width, segments,
                         # node at the end of every kept rib piece.
                         if i == 0:
                             kept_nodes.add((k, m))
-                        if i == n - 1:
+                        if i == total - 1:
                             kept_nodes.add(canon(k1, m1)[0])
     for (k, m) in near:
-        q = node_quad(k, m)
-        if (k, m) in kept_nodes or any(is_in(c[0]) for c in q):
-            kept.append(q)
+        qs = node_quad(k, m)
+        if (k, m) in kept_nodes or any(is_in(c[0]) for q in qs for c in q):
+            kept.extend(qs)
     for (k, m) in kept_nodes - near:
-        kept.append(node_quad(k, m))
+        kept.extend(node_quad(k, m))
     if fp:
         for (k, m) in kept_nodes | near:
             for ds in (0, 1):
                 for dt in (0, 1):
+                    if sig and ds != dt:
+                        continue  # a bond's straight edge: no corner to round
                     for q in _fillet_patch(k, m, ds, dt):
                         if any(is_in(c[0]) for c in q):
                             kept.append(q)
@@ -1856,7 +1913,8 @@ def _build_part(sheet, s, detail, woven, rotation, name, max_faces):
             detail.max_segments, offset=(s.offset_x, s.offset_y), detail=detail,
             max_faces=max_faces, rotation=rotation, period=period,
             rounding=getattr(s, "corner_round", 0.0) / 100.0,
-            round_segments=getattr(s, "corner_segments", 2))
+            round_segments=getattr(s, "corner_segments", 2),
+            hex_angle=getattr(s, "strand_angle", 0.785398) if s.pattern == "HEXAGON" else 0.0)
     except WireError as exc:
         if "larger than the surface" in str(exc):
             return None  # a part too small for even one cell
@@ -1866,7 +1924,7 @@ def _build_part(sheet, s, detail, woven, rotation, name, max_faces):
     else:
         offset = -s.rib_depth / 2 + s.surface_gap
     lift = None
-    if s.pattern == "DIAMOND" and getattr(s, "rib_tilt", 0.0) > 0.0:
+    if s.pattern in ("DIAMOND", "HEXAGON") and getattr(s, "rib_tilt", 0.0) > 0.0:
         lift = rib_lift(flat_verts, s.pattern, s.cell_width, s.cell_height, s.rib_width,
                         offset=(s.offset_x, s.offset_y), rotation=rotation, tilt=s.rib_tilt)
     return wrap_and_solidify(sheet, flat_verts, quads, s.rib_depth, offset,

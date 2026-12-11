@@ -24,7 +24,7 @@ _min_half = 0.0  # half a pixel in mm, so thin ribs never vanish from the swatch
 METAL = (0.78, 0.79, 0.81)
 SWATCH_FIELDS = ("pattern", "cell_width", "cell_height", "rib_width", "pattern_scale",
                  "weft_diameter", "strand_count", "pattern_rotation", "offset_x",
-                 "offset_y", "rib_tilt", "corner_round")
+                 "offset_y", "rib_tilt", "corner_round", "strand_angle")
 
 
 def _shade(b, alpha=1.0):
@@ -36,7 +36,48 @@ def _round(r):
     return 0.35 + 0.65 * math.sqrt(max(0.0, 1.0 - r * r)) * (0.8 + 0.2 * (1.0 - r) / 2.0)
 
 
+def _seg_dist(px, py, ax, ay, bx, by):
+    dx, dy = bx - ax, by - ay
+    ln = dx * dx + dy * dy
+    f = 0.0 if ln <= 0.0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / ln))
+    return math.hypot(px - ax - dx * f, py - ay - dy * f)
+
+
+def _hex_pixel(s, x, y, k):
+    w, h = s.cell_width * k, s.cell_height * k
+    rib = max(s.rib_width * k, 2.0 * _min_half)
+    half_b = core.hex_bond(w, h, s.strand_angle) / 2
+    ax, ay, bx, by = w / 2, h / 2, w / 2, -h / 2
+    det = ax * by - ay * bx
+    s0 = math.floor((x * by - y * bx) / det)
+    t0 = math.floor((ax * y - ay * x) / det)
+    # Half the bar's thickness: the node's top corner above its centre.
+    area = abs(det)
+    la = math.hypot(ax, ay)
+    hs = ht = rib * la / area / 2
+    bar = (hs + ht) * h / 2
+    tilt = min(1.0, s.rib_tilt / math.radians(30.0))
+    best = None
+    for kk in (s0 - 1, s0, s0 + 1):
+        for mm in (t0 - 1, t0, t0 + 1):
+            cx, cy = ax * kk + bx * mm, ay * kk + by * mm
+            if abs(y - cy) <= bar and abs(x - cx) <= half_b:
+                return _shade(0.85)
+            for ox, oy, along_a in ((ax, ay, True), (bx, by, False)):
+                d = _seg_dist(x, y, cx + half_b, cy, cx + ox - half_b, cy + oy)
+                if d <= rib / 2 and (best is None or d < best[0]):
+                    best = (d, along_a)
+    if best is None:
+        return None
+    along_a = best[1]
+    if tilt:
+        return _shade(0.82 + (0.15 if along_a else -0.2) * tilt)
+    return _shade(0.88 if along_a else 0.76)
+
+
 def _sheet_pixel(s, x, y, k):
+    if s.pattern == "HEXAGON":
+        return _hex_pixel(s, x, y, k)
     w, h = s.cell_width * k, s.cell_height * k
     rib = max(s.rib_width * k, 2.0 * _min_half)
     if s.pattern == "SQUARE":

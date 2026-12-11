@@ -12,7 +12,7 @@ import bpy
 PRESET_FIELDS = (
     "pattern", "cell_width", "cell_height", "rib_width", "rib_depth", "pattern_scale",
     "segments", "pattern_rotation", "mode", "trim_top", "trim_distance", "edge_style",
-    "frame_radius", "frame_sides", "band_width", "band_thickness", "rib_tilt", "corner_round", "corner_segments",
+    "frame_radius", "frame_sides", "band_width", "band_thickness", "rib_tilt", "corner_round", "corner_segments", "strand_angle",
     "strand_round", "strand_sides",
     "weft_diameter", "strand_count", "wire_sides", "detail_mode", "segments_min",
     "segments_max", "detail_angle",
@@ -31,6 +31,18 @@ BUILTIN = {
                                           rib_width=0.6, rib_depth=0.5, segments=3,
                                           rib_tilt=TILT, corner_round=45.0, corner_segments=1,
                                           strand_round=100.0, strand_sides=2),
+    "Rounded diamond 6x8.5 mm": dict(pattern="DIAMOND", cell_width=6.0, cell_height=8.5,
+                                     rib_width=0.7, rib_depth=0.6, segments=3,
+                                     rib_tilt=TILT, corner_round=45.0, corner_segments=1,
+                                     strand_round=100.0, strand_sides=2),
+    "Diamond 10x20 mm": dict(pattern="DIAMOND", cell_width=10.0, cell_height=20.0,
+                             rib_width=2.0, rib_depth=1.0, segments=3, rib_tilt=TILT),
+    "Long hexagon 5 mm": dict(pattern="HEXAGON", cell_width=21.5, cell_height=5.0,
+                            rib_width=1.2, rib_depth=0.6, segments=3,
+                            strand_angle=math.radians(45.0), rib_tilt=TILT),
+    "Hexagon 7.6x4.5 mm": dict(pattern="HEXAGON", cell_width=7.6, cell_height=4.5,
+                               rib_width=1.2, rib_depth=0.6, segments=3,
+                               strand_angle=math.radians(45.0), rib_tilt=TILT),
     "Fine expanded metal 4x3 mm": dict(pattern="DIAMOND", cell_width=4.0, cell_height=3.0,
                                        rib_width=0.45, rib_depth=0.4, segments=3,
                                        rib_tilt=TILT),
@@ -47,6 +59,9 @@ BUILTIN = {
                                 pattern_rotation=0.0),
     "Welded grid 6 mm": dict(pattern="WELDED", cell_width=6.0, cell_height=6.0,
                              rib_width=0.8, weft_diameter=0.0, wire_sides=8,
+                             pattern_rotation=0.0),
+    "Wire mesh 4.6 mm": dict(pattern="PLAIN_WEAVE", cell_width=4.6, cell_height=4.6,
+                             rib_width=0.7, weft_diameter=0.0, wire_sides=8,
                              pattern_rotation=0.0),
     "Plain weave 5 mm": dict(pattern="PLAIN_WEAVE", cell_width=5.0, cell_height=5.0,
                              rib_width=1.0, weft_diameter=0.0, wire_sides=8,
@@ -73,7 +88,7 @@ BUILTIN = {
 
 
 for _values in BUILTIN.values():
-    _values["category"] = ("Expanded metal" if _values["pattern"] == "DIAMOND"
+    _values["category"] = ("Expanded metal" if _values["pattern"] in ("DIAMOND", "HEXAGON")
                            else "Grids" if _values["pattern"] in GRID_PATTERNS else "Woven wire")
 
 
@@ -82,7 +97,7 @@ def category_of(values):
     if cat:
         return cat
     pattern = values.get("pattern")
-    return ("Expanded metal" if pattern == "DIAMOND"
+    return ("Expanded metal" if pattern in ("DIAMOND", "HEXAGON")
             else "Grids" if pattern in GRID_PATTERNS else "Woven wire")
 
 
